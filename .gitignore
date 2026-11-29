@@ -12,3 +12,7 @@ __pycache__/
 venv/
 .venv/
 env/
+
+# macOS Finder metadata
+.DS_Store
+**/.DS_Store

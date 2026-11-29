@@ -5,6 +5,12 @@ ELRS MAVLink link. This is the spine: deterministic skills, a safety arbiter,
 and synchronised logging. No LLM, no vision — those attach to it later, and
 the shape is already cut for them.
 
+## Demo
+
+[![Watch the demo on YouTube](https://img.youtube.com/vi/NUv60M8baXU/hqdefault.jpg)](https://www.youtube.com/watch?v=NUv60M8baXU)
+
+*Click the image to watch the video on YouTube.*
+
 ## Layout
 
 ```
