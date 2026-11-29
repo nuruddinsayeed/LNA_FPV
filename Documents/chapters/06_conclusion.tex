@@ -1,0 +1,192 @@
+
+\chapter{Conclusion and Outlook}
+\label{ch:conclusion}
+
+This chapter summarizes the work, answers the research questions posed in
+\Cref{sec:research-questions}, and explains the directions for future work.
+
+\section{Summary}
+\label{sec:conclusion-summary}
+
+This thesis designed, built and tested a natural language interface for a
+small indoor \ac{FPV} drone. Both the large language model and the YOLOE
+detector run on the ground station. This keeps all data on the operator's
+own computer, and the system does not depend on an internet connection or
+its delays. The language model does only the highest level of planning, and
+only before the aircraft is armed: it turns the request into a plan made of
+the drone's skills. A validator then checks whether the plan can be carried
+out. If it can, the plan is shown to the operator, and the drone flies it
+only after the operator has confirmed it. The flight itself is carried out
+by fixed, predictable software, watched by a safety arbiter that works
+independently of the planner.
+
+Two prototype aircraft were built, only to develop the interface and to
+test it. Both use typical \ac{FPV} parts, in particular those of small
+indoor \ac{FPV} drones, so that the interface can also work with other
+drones of this kind. For the same reason, they carry no companion computer
+and no heavy extra sensors. Each aircraft is controlled entirely over a
+single ExpressLRS link. The interface therefore needs no Wi-Fi or mobile
+network and works anywhere within the range of the radio link, unlike
+typical systems that rely on a companion computer and a Wi-Fi or mobile
+connection.
+
+On the ground, an open-vocabulary detector watches the analog video. This
+lets a plan search for an object named in the instruction, turn toward it
+and fly up to it.
+
+Two end-to-end series were flown with the 2.2-inch aircraft: 47 flights
+from eight instructions in English and German. A third, shorter series
+repeated one of these instructions with the 3.5-inch aircraft.
+\begin{itemize}
+  \item \textbf{Series K}, with an earlier version of the system and
+    \texttt{qwen3:8b}: the plan was right in 20 of 23 flights, and 16 of
+    these 20 flights succeeded. Every flight that did not succeed has a
+    known cause, and each fix was tested against the case that had failed.
+  \item \textbf{Series M}, with the final version and
+    \texttt{gpt-oss:20b}: the plan was right in 21 of 24 flights, and all 21
+    succeeded. These included ten of ten approaches to a person. By tape,
+    nine of them ended between $-0.13$ and $+0.20$\,m from the requested
+    distance.
+  \item \textbf{Series N}, with the final version, \texttt{gpt-oss:20b}
+    and the 3.5-inch aircraft: the instruction ``look for a person and get
+    closer to them, but not nearer than two metres'' was planned right and
+    completed in three of three flights. By tape, the aircraft stopped 2.01
+    to 2.11\,m from the person. This shows that the interface also works on
+    a second, larger airframe.
+\end{itemize}
+
+In addition, development flights tested each part on its own: how the
+aircraft flies by default, the camera and its mounting, three ways of
+measuring the distance to a person, the causes of the unwanted climbs and
+the sideways drift that limited the aircraft most, and how the approach
+behaves with a lower floor and a fast drift.
+
+\section{Answers to the Research Questions}
+\label{sec:answers}
+
+The research questions are discussed in detail in \Cref{sec:discussion};
+the short answers are:
+
+\begin{description}[leftmargin=3.2em, labelindent=0pt, labelwidth=2.8em, labelsep=0.4em, align=left]
+  \item[RQ1] A local \ac{LLM} can be integrated by letting it plan only
+        once, on the ground, before takeoff, as a list of predefined skills.
+        The model can then be swapped by name without changing anything
+        else.
+  \item[RQ2] Both local models planned most flights correctly, 20 of 23 and
+        21 of 24, and each made only one repeatable mistake, can be fixed by propmt improvement.
+  \item[RQ3] The model's output is kept safe by a validator, the operator's
+        confirmation and an independent safety arbiter. Only rules that are
+        checked in code, however, are guaranteed.
+  \item[RQ4] The main limit was the aircraft's estimate of its own movement
+        under vibration, not the understanding of language by the \ac{LLM}. Steering by
+        what the camera sees worked around it.
+\end{description}
+
+\section{Critical Reflection}
+\label{sec:reflection}
+
+Four things worked better than expected.
+\begin{itemize}
+  \item The local models were reliable enough that no effort had to go into
+    tuning the prompt, and each model's one repeated mistake was easy to
+    see once it had been found.
+  \item Recording every flight so that it can be replayed turned each flight
+    into a permanent test. It caught problems that the pilot had only
+    sensed, and it allowed a corrected version to be checked against a
+    whole evaluation without flying.
+  \item Grading plans with rules written in code made the planner's
+    evaluation repeatable, and swapping the model took only one run.
+  \item Testing each new feature on the ground first, for example the detector with the drone on a stand or the planner with a benchmark, found most bugs before they could cause a problem in the air.
+\end{itemize}
+
+Several things did not go well.
+\begin{itemize}
+  \item Advice on autopilot parameters was wrong twice, in ways that only a
+    flight showed: the ground station identifier and the altitude fence.
+  \item Two methods that looked sound on paper, measuring distance by
+    parallax and correcting the height from the ground station, failed in
+    the air and cost flights.
+  \item The autopilot's own log, which explained both the climb and the
+    sideways slide, was read late. It should have been collected from the
+    very first flight.
+  \item The approach was designed never to turn, because the heading
+    estimate is unreliable. It took two lost approaches to see that not
+    turning does not keep the target in view. The fix was to measure the
+    direction to the target again, rather than to trust the old heading for
+    longer.
+\end{itemize}
+
+Knowing what is known now, the work would be done differently: the
+autopilot's logs and vibration levels would be collected from the first
+flight; the camera mount would be made rigid and its tilt measured before
+any distance was trusted; the simulated aircraft would be matched to a
+real flight before any test relied on it; and the instructions for the
+evaluation would be written by other people before the planner was built.
+
+
+\section{Future Work}
+\label{sec:future-work}
+
+\begin{itemize}[leftmargin=*]
+  \item \textbf{Find the exact cause of the drift.} It is important to make the drone stable before flying it in GUIDED mode.
+      Therefore, analyze the autopilot's logs of the flights and watch the aircraft's path during an approach to see whether it slides or turns. Then soft-mount the flow sensor, balance the propellers, and check the result on the floor with the motors running, where the true movement is zero. This should remove the climb and the drift at their source.
+  \item \textbf{A fair model comparison.} Test both models, and the
+        university-hosted one, with the same software, prompt and grading
+        rules. Add further model sizes, instructions written by other
+        people, and forcing the model's output into the right format as an
+        alternative to the repair loop.
+  \item \textbf{Questions about the room.} One model reads ``is there anyone
+        in the room?'' as a search, the other as a question it cannot
+        answer. The prompt could explain that questions about the
+        surroundings are answered by looking, and the result of the search
+        could be turned into a sentence for the operator.
+  \item \textbf{More skills, and the model in the loop during flight.} New
+        skills would let the drone carry out more complex instructions. Many
+        of these also need feedback while flying. Today the model is asked
+        only once, so a mission ends at its first failed step, even when a
+        second \skill{face\_target} and approach would often complete it. In
+        future, the result of each skill could be sent back to the model
+        during the flight, so that it can plan the next step. This must not
+        make the drone stop and wait: while the model is thinking, the
+        current skill keeps flying, or the aircraft holds its position
+        safely. Every new plan from the model must still pass the validator
+        and the safety arbiter before it reaches the drone. This would also
+        allow instructions such as ``if you see nobody, climb and look
+        again''.
+  \item \textbf{Obstacle avoidance.} The drone does not avoid obstacles yet;
+        it relies on the room being clear along its path. A future version
+        should plan a path around obstacles. This needs more sensing in the
+        directions of flight. The 3.5-inch airframe is a good platform to
+        start with: it already flies the interface end to end
+        (\Cref{subsec:e2e-35inch}), can carry more weight, and already has
+        a forward rangefinder.
+  \item \textbf{A GPS mode for outdoor flights.} The system is built for
+        indoor flight, but the \ac{ELRS} link can reach much further than a
+        room. A second mode with a GPS receiver would let the same interface
+        work outdoors and over longer distances. GPS would also help with
+        the biggest problem found in this thesis: with many satellites in
+        view, the aircraft knows its position directly and does not slowly
+        drift, unlike with optical flow. The analog video would still work
+        for the detector, because it arrives on the ground with very little
+        delay. Its range and picture quality over longer distances would
+        have to be tested.
+  \item \textbf{Keep facing the target while hovering.} After
+        \skill{face\_target}, the hover does not correct the heading, so the
+        target drifts away by a few degrees per second. The same correction
+        as in the approach would keep it centred for as long as the plan
+        hovers.
+  \item \textbf{Better distance measurement.} The forward-facing
+        rangefinder of the 3.5-inch aircraft is already mounted, but its
+        readings are not yet used. Once it is aligned with the camera, it
+        would measure the real distance at the centre of the picture, which
+        is exactly where the approach now keeps the target.
+  \item \textbf{Battery and ground station watchdogs.} The software does
+        not read the battery during a flight. In five evaluation flights, the
+        autopilot reported a low battery without the software knowing. A
+        regular signal from the ground station that the autopilot checks,
+        for example with a script on the flight controller, would also
+        cover the case that the ground station program stops.
+  \item \textbf{Speech and a user study.} Add speech input (\ac{STT}), and
+        run a study with operators other than the author, as the original
+        fourth research question asked for.
+\end{itemize}

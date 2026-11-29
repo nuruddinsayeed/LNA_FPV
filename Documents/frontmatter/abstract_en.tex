@@ -1,0 +1,30 @@
+% ======================================================================
+% abstract_en.tex -- English abstract (translation of the Kurzfassung)
+% Status 2026-11-18: rewritten from the author's own draft. Update the
+% figures when version 0.38 has flown.
+% ======================================================================
+\chapter*{Abstract}
+\addcontentsline{toc}{chapter}{Abstract}
+
+FPV drones have become popular in recent years, first with hobbyists and
+filmmakers and increasingly as practical tools for everyday tasks. They are
+normally flown entirely by hand: a pilot steers the aircraft through video
+goggles, which takes training and constant attention. Recent progress in
+large language models (LLMs) makes it possible to give such a drone its
+instructions in plain language instead. This thesis proposes an interface in
+which a local LLM runs on the operator's ground station and plans the
+flight, supported by the open-vocabulary detector YOLOE, which recognizes
+objects in the camera image. The prototype flies two FPV cinewhoops built
+for this work, one with 2.2-inch and one with 3.5-inch propellers, indoors
+and without satellite positioning. Neither aircraft carries a companion computer: everything above
+the autopilot runs on the ground station, which reaches the aircraft over a
+single ExpressLRS MAVLink link. The same analog FPV video that the pilot
+sees is used to detect an object or a person, search for it and approach
+it. The system was tested in real flights started from instructions in
+English and German, ranging from hovering and turning to finding a person
+and approaching them; the local model produced a correct plan for most
+instructions, and most flights with a correct plan completed their task.
+The findings show that a
+local language model can take over the planning that would otherwise fall
+to the pilot, and that the limits of such a system lie in its sensors rather
+than in its understanding of language.

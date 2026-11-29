@@ -1,0 +1,10 @@
+# latexmk configuration
+# This machine has bibtex but not biber, so biblatex is configured with
+# backend=bibtex in latex-style/preamble.tex and latexmk must use bibtex too.
+
+$pdf_mode = 1;          # build PDF with pdflatex
+$bibtex_use = 2;        # always run bibtex and clean .bbl
+$pdflatex = 'pdflatex -interaction=nonstopmode -synctex=1 %O %S';
+
+# Extra files to remove on "latexmk -c"
+$clean_ext = 'bbl run.xml synctex.gz acn acr alg glo gls ist lol nav snm vrb %R-blx.bib';

@@ -1,0 +1,37 @@
+% ======================================================================
+% abstract_de.tex -- Kurzfassung (German abstract)
+% Guideline: max. 0.5-1 page, states the objective of the work.
+% Status 2026-11-18: neu geschrieben nach dem eigenen Entwurf des Autors.
+% Zahlen aktualisieren, sobald Version 0.38 geflogen ist.
+% ======================================================================
+\chapter*{Kurzfassung}
+\addcontentsline{toc}{chapter}{Kurzfassung}
+\begin{otherlanguage}{ngerman}
+
+FPV-Drohnen haben in den letzten Jahren stark an Beliebtheit gewonnen,
+zunächst bei Hobbypiloten und Filmemachern und zunehmend als praktisches
+Werkzeug für alltägliche Aufgaben. Gesteuert werden sie in der Regel
+vollständig von Hand: Ein Pilot lenkt das Fluggerät mit einer Videobrille,
+was Übung und ständige Aufmerksamkeit erfordert. Die jüngsten Fortschritte
+bei großen Sprachmodellen (Large Language Models, LLMs) ermöglichen es, einer
+solchen Drohne ihre Anweisungen stattdessen in natürlicher Sprache zu geben.
+Diese Arbeit stellt eine Schnittstelle vor, bei der ein lokales LLM auf der
+Bodenstation des Bedieners läuft und den Flug plant, unterstützt durch den
+Open-Vocabulary-Detektor YOLOE, der Objekte im Kamerabild erkennt. Der
+Prototyp fliegt zwei eigens für diese Arbeit aufgebaute FPV-Cinewhoops,
+einen mit 2,2-Zoll- und einen mit 3,5-Zoll-Propellern, in Innenräumen und
+ohne Satellitennavigation. Keines der beiden Fluggeräte trägt einen Begleitrechner:
+Alles oberhalb des Autopiloten läuft auf der Bodenstation, die das Fluggerät
+über eine einzige ExpressLRS-MAVLink-Funkstrecke erreicht. Dasselbe analoge
+FPV-Videobild, das der Pilot sieht, dient dazu, ein Objekt oder eine Person
+zu erkennen, danach zu suchen und darauf zuzufliegen. Das System wurde in
+realen Flügen mit Anweisungen auf Englisch und Deutsch erprobt, vom Schweben
+und Drehen bis zum Finden einer Person und dem Heranfliegen an sie; das
+lokale Modell erstellte für die meisten Anweisungen einen richtigen Plan,
+und die meisten Flüge mit richtigem Plan erfüllten ihre Aufgabe. Die
+Ergebnisse zeigen, dass ein lokales Sprachmodell die
+Planung übernehmen kann, die sonst beim Piloten liegt, und dass die Grenzen
+eines solchen Systems in seinen Sensoren liegen und nicht im
+Sprachverständnis.
+
+\end{otherlanguage}

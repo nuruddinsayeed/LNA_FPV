@@ -1,0 +1,83 @@
+% ======================================================================
+% Master document
+%
+% Build:  latexmk -pdf main.tex          (recommended, handles bibtex runs)
+% or:     pdflatex main -> bibtex main -> pdflatex main -> pdflatex main
+%
+% Structure follows https://www.christianbaun.de/hilfe_abschlussarbeit.html
+% Edit the thesis metadata (title, author, supervisors, ...) near the bottom
+% of latex-style/preamble.tex.
+% ======================================================================
+\documentclass[
+  12pt,
+  a4paper,
+  oneside,            % PDF version; use "twoside" for the double-sided printed version
+  openright,          % chapters start on right-hand (odd) pages
+  listof=totoc,       % lists of figures/tables appear in the table of contents
+  bibliography=totoc, % bibliography appears in the table of contents
+  numbers=noenddot,
+]{scrreport}
+
+\input{latex-style/preamble}
+
+% ----------------------------------------------------------------------
+% Draft mode: compile a single chapter without losing cross-references.
+% Uncomment \includeonly and list the files you are currently working on.
+% ----------------------------------------------------------------------
+%\includeonly{chapters/04_implementation}
+
+\begin{document}
+
+% ======================= Front matter (roman page numbers) ============
+\pagenumbering{roman}
+
+\input{frontmatter/titlepage}
+\cleardoublepage
+
+\input{frontmatter/declaration}
+\cleardoublepage
+
+\input{frontmatter/acknowledgments}
+\cleardoublepage
+
+\input{frontmatter/abstract_de}
+\cleardoublepage
+
+\input{frontmatter/abstract_en}
+\cleardoublepage
+
+\tableofcontents
+\cleardoublepage
+
+\listoffigures
+\cleardoublepage
+
+\listoftables
+\cleardoublepage
+
+\lstlistoflistings
+\cleardoublepage
+
+\input{frontmatter/acronyms}
+\cleardoublepage
+
+% ======================= Body (arabic page numbers) ===================
+\pagenumbering{arabic}
+\setcounter{page}{1}
+
+\include{chapters/01_introduction}
+\include{chapters/02_state_of_the_art}
+\include{chapters/03_design}
+\include{chapters/04_implementation}
+\include{chapters/05_evaluation}
+\include{chapters/06_conclusion}
+
+% ======================= Back matter ==================================
+\appendix
+\crefalias{chapter}{appendix}   % \Cref to an appendix reads "Appendix A"
+\input{backmatter/appendix}
+\cleardoublepage
+
+\printbibliography[heading=bibintoc,title={Bibliography}]
+
+\end{document}

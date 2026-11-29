@@ -1,0 +1,162 @@
+% ======================================================================
+% preamble.tex -- packages, layout, and global settings for the thesis
+%
+% Formatting choices here follow the guidelines at
+% https://www.christianbaun.de/hilfe_abschlussarbeit.html#Inhalt :
+%   - serif body font, block (justified) text
+%   - "sufficient" margins for annotations
+%   - numbered, captioned figures/tables/listings
+%   - orphan/widow control
+%   - double-sided layout with chapters starting on right-hand pages
+% ======================================================================
+
+% ---------- Encoding, fonts, language ----------
+\usepackage[utf8]{inputenc}
+\usepackage[T1]{fontenc}
+\usepackage{lmodern}                 % serif body font (Latin Modern)
+\usepackage[main=english,ngerman]{babel} % body text: English; German needed for
+                                          % Eidesstattliche Erklaerung / Kurzfassung
+\usepackage{csquotes}                % recommended by biblatex, context-aware quotes
+
+% ---------- Page geometry ----------
+% Generous inner margin for binding + annotation space, as recommended.
+\usepackage[a4paper,inner=3.5cm,outer=2.5cm,top=2.5cm,bottom=3cm,bindingoffset=0.3cm]{geometry}
+
+% ---------- Spacing & typographic quality ----------
+\usepackage{setspace}
+\onehalfspacing
+\usepackage{microtype}               % better justification & hyphenation
+\clubpenalty=10000                   % no "Schusterjunge" (orphan line)
+\widowpenalty=10000                  % no "Hurenkind" (widow line)
+\displaywidowpenalty=10000
+
+% ---------- Graphics, colors, tables ----------
+\usepackage{graphicx}
+\usepackage{xcolor}
+\usepackage{booktabs}
+\usepackage{caption}
+\usepackage{subcaption}
+\usepackage{placeins}              % \FloatBarrier keeps floats inside their section
+\captionsetup{labelfont=bf,font=small,margin=1em}
+
+% ---------- Diagrams ----------
+\usepackage{tikz}
+\usetikzlibrary{arrows.meta,positioning,fit,calc,decorations.pathreplacing}
+\usepackage{tabularx}
+
+% ---------- Math ----------
+\usepackage{amsmath}
+\usepackage{amssymb}
+
+% ---------- Source code listings ----------
+\usepackage{listings}
+\definecolor{codebg}{rgb}{0.96,0.96,0.96}
+\definecolor{codekeyword}{rgb}{0.0,0.0,0.6}
+\definecolor{codecomment}{rgb}{0.35,0.55,0.35}
+\definecolor{codestring}{rgb}{0.6,0.0,0.0}
+\lstset{
+  backgroundcolor=\color{codebg},
+  basicstyle=\ttfamily\small,
+  keywordstyle=\color{codekeyword}\bfseries,
+  commentstyle=\color{codecomment}\itshape,
+  stringstyle=\color{codestring},
+  numbers=left,
+  numberstyle=\tiny\color{gray},
+  numbersep=8pt,
+  frame=single,
+  breaklines=true,
+  showstringspaces=false,
+  captionpos=b,
+  tabsize=2,
+}
+\renewcommand{\lstlistlistingname}{List of Listings}
+
+% ---------- Lists ----------
+\usepackage{enumitem}
+
+% ---------- Abbreviations ----------
+% The "acro" package is used instead of "acronym": the latter clashes with
+% cleveref and produces spurious "multiply defined label" warnings.
+% Abbreviations are declared in latex-style/acronyms.tex (preamble-only)
+% and the list is printed by frontmatter/acronyms.tex.
+\usepackage{acro}
+\acsetup{list/display=used}          % only list abbreviations actually used
+\input{latex-style/acronyms}
+
+% ---------- Bibliography ----------
+% backend=bibtex: this machine has bibtex but not biber installed.
+% style=numeric: IEEE-like numbered citations, common for CS/engineering theses.
+\usepackage[backend=bibtex,style=numeric,sorting=nyt,giveninits=true,maxnames=99]{biblatex}
+\addbibresource{bibliography/references.bib}
+% Let long URLs in the bibliography break after letters and digits too,
+% so that web sources do not run into the margin.
+\setcounter{biburlnumpenalty}{100}
+\setcounter{biburlucpenalty}{100}
+\setcounter{biburllcpenalty}{100}
+
+% ---------- Cross-references & PDF metadata (load near the end) ----------
+\usepackage{hyperref}
+\hypersetup{
+  colorlinks=true,
+  linkcolor={black},
+  citecolor={teal!70!black},
+  urlcolor={blue!60!black},
+  bookmarksnumbered=true,
+  pdfstartview=FitH,
+}
+\usepackage{cleveref}
+\crefname{appendix}{appendix}{appendices}
+\Crefname{appendix}{Appendix}{Appendices}
+\crefname{listing}{listing}{listings}
+\Crefname{listing}{Listing}{Listings}
+
+% ---------- Header / footer style ----------
+\usepackage[headsepline,footsepline]{scrlayer-scrpage}
+\pagestyle{scrheadings}
+\clearpairofpagestyles
+\automark[section]{chapter}   % left pages: chapter, right pages: section
+\ihead{\headmark}
+\ohead{\pagemark}
+\cfoot{}
+
+% ---------- Writing aids ----------
+% \TODO{...} marks what is still open. Search the sources for \TODO before
+% submission; when none is left, delete the macro so a forgotten one fails
+% the build instead of printing.
+\newcommand{\TODO}[1]{\textcolor{red}{[TODO: #1]}}
+\newcommand{\dg}{\ensuremath{^{\circ}}}          % degrees: 45\dg
+\newcommand{\skill}[1]{\texttt{#1}}              % skill and parameter names
+
+% \photo{figures/name}{width}{height}{what belongs here}
+% Includes figures/name.pdf, .png, .jpg or .jpeg if one of them exists, and
+% otherwise draws a framed placeholder of the given size that says which
+% picture belongs there and under which file name. To fill a placeholder,
+% copy the picture into figures/ under that name and rebuild; nothing in the
+% chapter has to change. Like \TODO, a placeholder prints in red.
+\newcommand{\photo}[4]{%
+  \IfFileExists{#1.pdf}{\photobox{#2}{#3}{#1.pdf}}{%
+  \IfFileExists{#1.png}{\photobox{#2}{#3}{#1.png}}{%
+  \IfFileExists{#1.jpg}{\photobox{#2}{#3}{#1.jpg}}{%
+  \IfFileExists{#1.jpeg}{\photobox{#2}{#3}{#1.jpeg}}{%
+  \fbox{\parbox[c][\dimexpr #3-2\fboxsep-2\fboxrule\relax][c]{\dimexpr #2-2\fboxsep-2\fboxrule\relax}{%
+    \centering\small\color{red}Placeholder: #4\\[3pt]
+    \footnotesize\texttt{\detokenize{#1}}.jpg / .png / .pdf}}}}}}}
+% The picture, scaled to fit width x height, centred in a box of that size
+% so that side-by-side captions stay aligned.
+\newcommand{\photobox}[3]{%
+  \parbox[c][#2][c]{#1}{\centering
+    \includegraphics[width=#1,height=#2,keepaspectratio]{#3}}}
+
+% ---------- Convenience macros for metadata (edit these for your thesis) ----------
+\newcommand{\thesisTitle}{Design, Implementation, and Evaluation of a Local LLM-Based Natural Language Interface for Autonomous FPV Drones}
+\newcommand{\thesisType}{Master's Thesis}                  
+\newcommand{\thesisDegree}{Master of Science (M.Sc.)}        
+\newcommand{\thesisAuthor}{Nur Uddin Muhammad Syeed}
+\newcommand{\thesisMatriculation}{1420731}
+\newcommand{\thesisUniversity}{Frankfurt University of Applied Sciences}
+\newcommand{\thesisFaculty}{Department 2 / Computer Science and Engineering}
+\newcommand{\thesisProgramme}{High Integrity Systems}
+\newcommand{\thesisFirstSupervisor}{Prof. Dr. Christian Baun}
+\newcommand{\thesisSecondSupervisor}{Prof. Dr. Matthias Deegener}
+\newcommand{\thesisCity}{Frankfurt am Main}
+\newcommand{\thesisSubmissionDate}{\today}

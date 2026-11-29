@@ -1,0 +1,2073 @@
+\chapter{Evaluation}
+\label{ch:evaluation}
+
+This chapter tests the implemented system against the requirements of
+\Cref{sec:requirements}. It first explains how the measurements were made,
+so that they can be repeated. It then reports the development flights,
+starting with the basic flight behavior and working up to the higher
+layers. After that come two end-to-end evaluations, in which flights were
+started from instructions in natural language, and finally a discussion of
+the results.
+
+\section{Methodology}
+\label{sec:methodology}
+
+All results in this chapter come from real flights. The offline simulation
+of \Cref{sec:recording-implementation} is only used to test the skills, not
+to produce results. Every other
+number is calculated from a flight log or a planning log by the analysis
+tools of \Cref{sec:recording-implementation}, and flight logs are included
+with this thesis. The text also says what kind of statement each one is:
+\begin{itemize}
+  \item \emph{measured} values come from a log or a tape measure;
+  \item \emph{observed} facts were seen by the pilot;
+  \item \emph{inferred} statements are conclusions that the logs support
+    but do not prove.
+\end{itemize}
+
+The evaluation is built up in layers, like the system itself. The flight
+behavior is measured first, without the language model, so that later
+problems can be traced to the right layer. Then follow the perception, on
+the ground and in flight, each skill on its own, the planner on the ground,
+and finally the complete chain in flight.
+
+\paragraph{Plan and flight are judged separately.} For every flight started
+from an instruction, two questions are asked: was the plan right for the
+instruction, and did the aircraft then carry it out correctly? Each plan is
+judged against a rubric, a checklist written for the instruction before the
+flight. The rubric lists the skills the plan must contain, in order, with
+their parameter values and how far these may differ. Extra steps are
+allowed where they do no harm. If an instruction can be understood in two
+ways, both readings pass. If the system cannot do what is asked, a plan
+that works within this limit passes just as well as a refusal. The same plan always gets the same grade.
+
+\paragraph{Three outcomes, not two.} Each flight falls into one of three
+classes:
+\begin{itemize}
+  \item \emph{completed}: every step ended as intended and the aircraft
+    landed by itself;
+  \item \emph{stopped safely}: a safety check ended the flight for a good
+    reason, for example because the person left the area of the picture in
+    which the approach is allowed to act;
+  \item \emph{failed}: everything else.
+\end{itemize}
+The middle class exists because counting a safe stop as a failure would
+punish the system for behaving safely. The rules for each class are written
+in the code and listed in \Cref{tab:e2e-causes}.
+
+\paragraph{Ground truth.} The aircraft's position is only known from its own
+estimate. The only independent reference is a tape measure, used for the
+distance to the person before and after an approach, and for the distance
+that \skill{move} actually flew. Success rates are given with 95\,\% Wilson
+confidence intervals.
+
+\section{Experimental Setup}
+\label{sec:setup}
+
+The flights took place in two different rooms, each with a ceiling of
+2.50\,m, with the platform of \Cref{tab:platform}. The height
+limit of the arbiter was 1.20\,m and the takeoff height 0.80\,m in all
+flights. Flight series A to J and L are development flights, each
+made to test one capability, and series K and M are the end-to-end
+evaluations. Series N repeats one instruction of the evaluation on the
+3.5-inch aircraft (\Cref{subsec:e2e-35inch}). The optical flow sensor needs a floor with visible texture to
+measure motion; \Cref{fig:floors} shows the floors of the two rooms.
+
+\begin{figure}[htbp]
+  \centering
+  \begin{subfigure}[t]{0.48\textwidth}
+    \centering
+    \includegraphics[width=\linewidth,height=55mm,keepaspectratio]{figures/floor_room1.png}
+    \caption{Room 1: floor with a wood pattern.}
+    \label{fig:floor-room1}
+  \end{subfigure}\hfill
+  \begin{subfigure}[t]{0.48\textwidth}
+    \centering
+    \includegraphics[width=\linewidth,height=55mm,keepaspectratio]{figures/floor_room2.png}
+    \caption{Room 2: dark floor with a fine speckled pattern.}
+    \label{fig:floor-room2}
+  \end{subfigure}
+  \caption[Floor texture of the two flight rooms]%
+          {Floor texture of the two rooms in which the flights took place.
+           K series were flowen in A and M series were flown in M texture room.}
+  \label{fig:floors}
+\end{figure}
+
+\section{Metrics}
+\label{sec:metrics}
+
+\begin{itemize}[leftmargin=*]
+  \item \textbf{Plan correctness:} share of plans that satisfy the rubric of
+        their instruction; correct refusals count as correct.
+  \item \textbf{Mission outcome:} completed, stopped safely, or failed
+        (\Cref{sec:methodology}); end to end, a flight succeeds when its plan
+        was right and it completed.
+  \item \textbf{Planning time:} time from instruction to validated plan, and
+        the number of repair rounds.
+  \item \textbf{Heading error:} difference between reported and commanded
+        heading at the end of each leg of a turn, and the bearing of a target
+        after \skill{face\_target}.
+  \item \textbf{Height error:} rangefinder height minus commanded height,
+        and the rate at which it grows.
+  \item \textbf{Position hold:} distance from the hold point in the
+        \ac{EKF} frame. This cannot see drift of the estimate itself.
+  \item \textbf{Range error:} believed distance to the target minus the
+        distance measured by tape.
+  \item \textbf{Bearing during an approach:} the angle between the nose and
+        the target as the camera sees it, at every tick, and the heading
+        correction the approach commanded to keep it small.
+  \item \textbf{Scene age:} age of the newest detector result when the
+        control loop reads it.
+  \item \textbf{Arbiter interventions:} ticks in which the arbiter changed or
+        blocked a setpoint, and aborts.
+\end{itemize}
+
+\section{Results of the Development Flights}
+\label{sec:results}
+
+\subsection{Baseline Flight Behavior}
+\label{subsec:res-baseline}
+
+Series B is six flights of the search skill through 360\dg{} in eight legs
+without a target. \Cref{tab:results-baseline} summarizes them.
+
+\begin{table}[htbp]
+  \centering
+  \small
+  \caption[Baseline: autonomous 360\dg{} sweep]%
+          {Baseline: six autonomous 360\dg{} sweeps without camera or language}
+  \label{tab:results-baseline}
+  \begin{tabular}{@{}lr@{}}
+    \toprule
+    Quantity & Result over six flights \\
+    \midrule
+    Flights completed                 & 6 of 6 \\
+    Legs completed                    & 48 of 48 \\
+    Arbiter interventions             & 0 \\
+    Duration of the sweep             & 38.7--40.5\,s \\
+    Heading error at the end of a leg (45 legs) & mean 0.59\dg, worst 1.64\dg \\
+    Final heading error               & $-0.9$\dg{} to $+1.6$\dg \\
+    Yaw rate achieved (20\dg/s commanded) & 17.5\dg/s \\
+    Position hold, 95th percentile    & 0.15--0.18\,m \\
+    Position hold, maximum            & 0.17--0.22\,m \\
+    Real height, mean per flight      & 0.70--0.91\,m \\
+    Commanded height (\acs{EKF} frame) & 0.52--0.77\,m \\
+    \bottomrule
+  \end{tabular}
+\end{table}
+
+\begin{figure}[htbp]
+  \centering
+  \begin{subfigure}[b]{0.44\textwidth}
+    \centering
+    \begin{tikzpicture}[font=\footnotesize]
+      % circle of the sweep and the eight legs
+      \draw[black!25] (0,0) circle (1.9);
+      \foreach \a in {0,45,...,315} {
+        \draw[black!35] (0,0) -- ({90-\a}:1.9);
+        \fill[black] ({90-\a}:1.9) circle (1.6pt);
+      }
+      % one leg highlighted, clockwise
+      \draw[very thick, -{Stealth[length=2.5mm]}, orange!85!black]
+        (90:1.9) arc (90:45:1.9);
+      \node[orange!85!black, align=left, anchor=south west] at (40:2.1)
+        {one leg: 45\dg,\\then a pause};
+      % aircraft at the centre, nose up
+      \draw[thick, fill=white] (-0.18,-0.12) -- (0,0.28) -- (0.18,-0.12) -- cycle;
+      \node[above] at (90:1.95) {start};
+      \node[align=center, anchor=north] at (0,-2.35)
+        {8 legs per flight, 48 of 48 completed\\
+         heading error at the end of a leg:\\
+         mean 0.59\dg, worst 1.64\dg\\
+         sweep: 38.7--40.5\,s, yaw rate 17.5\dg/s};
+    \end{tikzpicture}
+    \caption{The 360\dg{} sweep: eight clockwise legs of 45\dg, with the
+      measured results over six flights.}
+    \label{fig:baseline-sweep}
+  \end{subfigure}\hfill
+  \begin{subfigure}[b]{0.52\textwidth}
+    \centering
+    \begin{tikzpicture}[font=\footnotesize, x=6.0cm, y=1.05cm]
+      % axis
+      \draw[->] (0,0) -- (1.05,0) node[right] {m};
+      \foreach \v in {0,0.2,0.4,0.6,0.8,1.0}
+        \draw (\v,0) -- (\v,-0.12) node[below] {\v};
+      \foreach \v in {0.1,0.3,0.5,0.7,0.9}
+        \draw[black!40] (\v,0) -- (\v,-0.07);
+      \foreach \v in {0.2,0.4,0.6,0.8,1.0}
+        \draw[black!10] (\v,0.3) -- (\v,4.75);
+      % range bars: from--to over the six flights
+      \newcommand{\rbar}[4]{%
+        \fill[#4] (#2,#1-0.18) rectangle (#3,#1+0.18);
+        \node[anchor=east] at (#2-0.01,#1) {#2};
+        \node[anchor=west] at (#3+0.01,#1) {#3};}
+      \rbar{4}{0.52}{0.77}{blue!55}
+      \rbar{3}{0.70}{0.91}{orange!80}
+      \rbar{2}{0.17}{0.22}{black!45}
+      \rbar{1}{0.15}{0.18}{black!25}
+      % labels
+      \node[anchor=south west, inner sep=1pt] at (0,4.3) {commanded height (\acs{EKF})};
+      \node[anchor=south west, inner sep=1pt] at (0,3.3) {real height, mean per flight};
+      \node[anchor=south west, inner sep=1pt] at (0,2.3) {position hold, maximum};
+      \node[anchor=south west, inner sep=1pt] at (0,1.3) {position hold, 95th percentile};
+    \end{tikzpicture}
+    \caption{Range over the six flights (lowest to highest flight) of the
+      commanded and the real height, and of how far the aircraft moved
+      while holding its position.}
+    \label{fig:baseline-ranges}
+  \end{subfigure}
+  \caption[Baseline: results of the 360\dg{} sweep]%
+          {Results of the six baseline sweeps without camera or language
+           model (\Cref{tab:results-baseline}). The real height lies higher
+           than the height commanded in the estimator's frame;
+           \Cref{subsec:res-altitude} explains the difference. Source: own
+           measurements.}
+  \label{fig:results-baseline}
+\end{figure}
+
+Three of the 48 legs are excluded from the heading error because the
+\ac{EKF} re-aligned its heading during them (\Cref{subsec:res-heading}).
+
+\subsection{Height: the Aircraft Flies Above What It Is Commanded}
+\label{subsec:res-altitude}
+
+In every flight of series B the rangefinder height was above the commanded
+height: on average by 0.11 to 0.25\,m per flight, wandering over 0.32 to
+0.54\,m. One relation explains this in all six flights. Let $v_z$ be the
+error of the \ac{EKF}'s vertical velocity, smoothed, positive downward. Then
+\begin{equation}
+  h_\mathrm{real} - h_\mathrm{commanded} \;\approx\; 0.06\,\mathrm{m} + 2.0\,\mathrm{s}\cdot v_z ,
+  \label{eq:altitude-model}
+\end{equation}
+with the coefficient between 1.8 and 2.1\,s and the offset between 0.055 and
+0.063\,m per flight. The \ac{EKF} height sits about $1.0\,\mathrm{s}\cdot
+v_z$ above its target, which is what a position loop of gain one per second
+does when it cancels a descent that is not happening; and the rangefinder
+sits a further $1.1\,\mathrm{s}\cdot v_z + 0.06$\,m above the \ac{EKF}
+height. In series B, $v_z$ was between $+0.02$ and $+0.09$\,m/s on average.
+
+The size of $v_z$ varied strongly between sessions. Real height above the
+commanded height was $+0.06$\,m in the first flights of series C, $+0.47$ to
+$+0.76$\,m in series D, $+0.21$ to $+0.36$\,m in the later flights of series
+C, and $0.15$ to $0.31$\,m in series E after the aircraft had been left
+powered for several minutes before the first flight. In the first session of
+series H six of nine flights were aborted by the arbiter for height; their
+climb rates were $+0.031$ to $+0.098$\,m/s, against $-0.024$ to $+0.002$\,m/s
+in the three that completed, with no overlap. Over the development flights
+the arbiter's height abort fired twelve times, each time on a real climb.
+
+\paragraph{Cause.} To find the cause, the autopilot's own log was examined,
+with a focus on its vibration data. The accelerometer readings were first
+corrected for the aircraft's tilt, so that only the truly vertical part
+remained. They were then compared in three situations
+(\Cref{fig:results-vertical}). While the aircraft stands on the floor, it
+does not accelerate at all, so the accelerometer should read exactly
+gravity. Any difference from gravity is therefore an error of the sensor
+itself.
+
+\begin{figure}[htbp]
+  \centering
+  \begin{tikzpicture}[font=\small, x=1.1cm, y=11cm]
+    % grid
+    \foreach \y in {0.1,0.2,0.3,0.4,0.5}
+      \draw[black!10] (0,\y) -- (10,\y);
+    \foreach \x in {2,4,6,8,10}
+      \draw[black!10] (\x,0) -- (\x,0.5);
+    % axes
+    \draw[->] (0,0) -- (10.4,0);
+    \node at (5,-0.075) {vertical vibration level (VibeZ)};
+    \draw[->] (0,0) -- (0,0.53);
+    \node[rotate=90, anchor=south] at (-0.75,0.25)
+      {accelerometer error (m/s\textsuperscript{2})};
+    \foreach \x in {0,2,4,6,8,10}
+      \draw (\x,0) -- (\x,-0.008) node[below] {\x};
+    \foreach \y in {0,0.1,0.2,0.3,0.4,0.5}
+      \draw (0,\y) -- (-0.12,\y) node[left] {\y};
+    % measurements, connected in order
+    \draw[thick, orange!85!black] (0.2,0.007) -- (3.7,0.090) -- (9.0,0.430);
+    \fill[orange!85!black] (0.2,0.007) circle (2.4pt);
+    \fill[orange!85!black] (3.7,0.090) circle (2.4pt);
+    \fill[orange!85!black] (9.0,0.430) circle (2.4pt);
+    \draw[black!40] (0.25,0.015) -- (0.6,0.135);
+    \node[anchor=south west, align=left] at (0.45,0.135)
+      {on the floor, motors off\\0.007\,m/s\textsuperscript{2}};
+    \draw[black!40] (3.85,0.088) -- (5.55,0.115);
+    \node[anchor=north west, align=left] at (5.55,0.145)
+      {on the floor, motors running\\0.090\,m/s\textsuperscript{2}};
+    \node[anchor=east, align=right] at (8.8,0.43)
+      {hovering\\0.430\,m/s\textsuperscript{2}};
+  \end{tikzpicture}
+  \caption[Accelerometer error against vibration]%
+          {Error of the vertical accelerometer reading, with the tilt
+           removed, plotted against the autopilot's vertical vibration level
+           (VibeZ), in one flight of series B, from the autopilot's own log.
+           The error grows
+           with the vibration: it is close to zero with the motors off,
+           already present on the floor with the motors running, and almost
+           five times larger in hover.}
+  \label{fig:results-vertical}
+\end{figure}
+
+The middle row is the key comparison. The aircraft is still standing on the
+floor, but with the motors running, the accelerometer already reads
+0.09\,m/s\textsuperscript{2} too little. In the air, where the vibration is
+stronger, this error grows to 0.43\,m/s\textsuperscript{2}. The more the
+aircraft vibrates, the larger the error.
+
+This small error had a large effect. Because the accelerometer read too
+little, the autopilot's estimator concluded that the aircraft was sinking.
+Its estimated vertical speed reached 0.53\,m/s downward, while the aircraft
+was in fact rising. The gap between this estimate and the rangefinder grew
+to 0.60\,m. To stop the supposed descent, the autopilot added more and more
+thrust, until the rangefinder read 1.83\,m and the arbiter stopped the
+flight.
+
+The vibration level stayed far below the autopilot's usual warning
+threshold. That threshold, however, is meant to catch vibration so strong
+that the estimator breaks down, not a small, constant error like this one.
+It is therefore inferred, but not proven, that vibration caused the height
+errors in all series. Two observations support this: within the one log,
+the error grows step by step with the vibration, and the evaluation flights
+of series K, flown after the camera mount had been tightened, had no height
+abort.
+
+\paragraph{A correction loop does not help.} In series G, a slow correction
+loop on the ground station was tried: it lowered the commanded height until
+the rangefinder agreed. This did not work. The loop worked against the
+autopilot's own height controller, and the two pushed the aircraft down to
+the lowest allowed height. In one flight, it came down to only 13\,cm above
+the floor. At that height the optical flow sensor no longer worked well,
+and the aircraft drifted 1.15\,m sideways, the largest uncontrolled movement
+of the whole project. The loop was therefore removed.
+
+\subsection{Heading and Sideways Drift}
+\label{subsec:res-heading}
+
+\paragraph{Sideways slide.} In 24 of 25 approaches of series H, I and J, a
+person who stood still slowly moved across the picture, always in the same
+direction, at a median rate of $-1.04$\dg{} per second. At the same time, the
+heading reported by the autopilot changed by no more than $\pm3.3$\dg. The
+pilot saw that the aircraft did not turn but slid sideways.
+
+The main cause of this slide is again vibration. It makes the optical flow
+sensor report movement that is not happening, and the autopilot then moves
+the aircraft to cancel it. Two changes dealt with this. First, the optical
+flow sensor was mounted on soft silicone pads, which absorb much of the
+vibration. Second, the aircraft can still slide a little, so the control
+loop now turns the aircraft back toward the target while it flies
+(\Cref{subsec:e2e-centring}). With this heading correction, the aircraft
+still reaches its goal, for example a person or an object it is asked to
+approach.
+
+\subsection{The Safety Arbiter in Flight}
+\label{subsec:res-arbiter}
+
+In series A, the arbiter capped the commanded height at 1.20\,m. The
+aircraft still flew higher than this, by 0.50, 0.63 and 0.85\,m, and once
+reached 2.05\,m under a 2.50\,m ceiling. Each time, the arbiter's
+check on the real height ended the flight within 4.0 to 4.7\,s. The lesson
+is simple: capping the command only limits what the aircraft is asked to
+do, not where it actually goes.
+
+Testing how the arbiter handles bad commands in flight would not be safe.
+Instead, recorded flights were replayed with bad commands added on purpose:
+\begin{itemize}
+  \item a command to fly to 10\,m was rejected, and nothing was sent;
+  \item a command 40\,\% above the ceiling was trimmed down to the ceiling
+    and then sent;
+  \item three rejected commands in a row stopped the skill.
+\end{itemize}
+
+\subsection{Camera Calibration}
+\label{subsec:res-calibration}
+
+Each camera was calibrated on the picture as it arrives at the ground
+station, after the whole video path, not on the camera alone.
+\Cref{tab:results-calibration} lists the results. For both lenses, the
+fisheye model fits best.
+
+\begin{table}[htbp]
+  \centering
+  \small
+  \caption[Camera calibration results]%
+          {Camera calibration results.}
+  \label{tab:results-calibration}
+  \begin{tabular}{@{}lrrr@{}}
+    \toprule
+    & 3.5-inch & 2.2-inch, first & 2.2-inch, evaluation \\
+    \midrule
+    Capture size (pixels)           & 720$\times$576 & 720$\times$576 & 1920$\times$1080 \\
+    Views used                      & 18 of 20 & 17 of 20 & 16 of 20 \\
+    Reprojection error (pixels)     & 0.44 & 0.782 & 0.411 \\
+    Horizontal field of view        & 89.3\dg & 110.3\dg & 108.4\dg \\
+    Mounting tilt, upward           & 16.05\dg & -- & 12.84\dg \\
+    \bottomrule
+  \end{tabular}
+\end{table}
+
+
+The calibration cannot show how far the camera is tilted upward on the
+frame, because the board is held in front of the camera and says nothing
+about the ground. The tilt was therefore measured against a wall.
+
+\subsection{Perception on the Ground}
+\label{subsec:res-perception-ground}
+
+The detector was measured on the ground for 30\,s with the aircraft's camera
+and no vehicle connected (\Cref{tab:results-perception-ground}). A person and
+a chair were in view.
+
+\begin{table}[htbp]
+  \centering
+  \small
+  \caption[Detector performance on the ground]%
+          {Detector performance on the ground, YOLOE-11s on the \acs{CPU},
+           720$\times$576, 30\,s.}
+  \label{tab:results-perception-ground}
+  \begin{tabular}{@{}lr@{}}
+    \toprule
+    Quantity & Result \\
+    \midrule
+    Scenes per second                          & 20.2 \\
+    Inference time, median / 95th percentile   & 43 / 46\,ms \\
+    Scene age at a 10\,Hz tick, median / worst & 0.07 / 0.15\,s \\
+    Ticks with a scene younger than 0.6\,s     & 99\,\% \\
+    Person: share of scenes, longest track     & 100\,\%, 29.8\,s \\
+    Person: accepted by the search rule        & 98\,\% of sightings \\
+    Chair: share of scenes, track identifiers  & 35\,\%, 5 \\
+    Chair: accepted by the search rule         & 1\,\% of sightings \\
+    Video delay, screen to frame (upper bound) & 183\,ms (165--201) \\
+    \bottomrule
+  \end{tabular}
+\end{table}
+
+\begin{figure}[htbp]
+  \centering
+  \begin{subfigure}{\textwidth}
+    \centering
+    \begin{tikzpicture}[font=\small, x=0.0145cm, y=0.75cm]
+      % grid and axis
+      \foreach \x in {100,200,300,400,500}
+        \draw[black!10] (\x,0.5) -- (\x,-3.6);
+      \draw[->] (0,-3.6) -- (640,-3.6);
+      \foreach \x in {0,100,200,300,400,500,600}
+        \draw (\x,-3.6) -- (\x,-3.72) node[below] {\x};
+      \node at (300,-4.75) {time (ms)};
+      \draw (0,0.5) -- (0,-3.6);
+      % age limit
+      \draw[dashed, red!70!black, thick] (600,0.5) -- (600,-3.6);
+      \node[anchor=south, align=center, red!70!black, font=\footnotesize]
+        at (600,0.5) {age limit 0.6\,s\\99\,\% of ticks below};
+      % rows
+      \node[anchor=east] at (-8,0) {detector inference};
+      \fill[blue!55] (0,-0.22) rectangle (43,0.22);
+      \draw (46,-0.15) -- (46,0.15);
+      \node[anchor=west] at (55,0) {43\,ms (95\,\% below 46)};
+      \node[anchor=east] at (-8,-1) {time between scenes};
+      \fill[blue!35] (0,-1.22) rectangle (49.5,-0.78);
+      \node[anchor=west] at (59,-1) {50\,ms (20.2 scenes per second)};
+      \node[anchor=east] at (-8,-2) {scene age at a tick};
+      \fill[orange!75] (0,-2.22) rectangle (70,-1.78);
+      \draw (70,-2) -- (150,-2);
+      \draw (150,-2.15) -- (150,-1.85);
+      \node[anchor=west] at (160,-2) {median 70, worst 150\,ms};
+      \node[anchor=east] at (-8,-3) {video delay};
+      \fill[green!50!black!60] (0,-3.22) rectangle (183,-2.78);
+      \draw (165,-3) -- (201,-3);
+      \draw (165,-3.12) -- (165,-2.88);
+      \draw (201,-3.12) -- (201,-2.88);
+      \node[anchor=west] at (211,-3) {183\,ms (165--201), upper bound};
+    \end{tikzpicture}
+    \caption{Timing}
+    \label{fig:results-perception-timing}
+  \end{subfigure}
+
+  \vspace{1.2em}
+
+  \begin{subfigure}{\textwidth}
+    \centering
+    \begin{tikzpicture}[font=\small, x=0.085cm, y=0.6cm]
+      \foreach \x in {25,50,75,100}
+        \draw[black!10] (\x,0.6) -- (\x,-3.6);
+      \draw[->] (0,-3.6) -- (106,-3.6);
+      \foreach \x in {0,25,50,75,100}
+        \draw (\x,-3.6) -- (\x,-3.75) node[below] {\x};
+      \node at (50,-5.05) {share (\%)};
+      \draw (0,0.6) -- (0,-3.6);
+      % person
+      \node[anchor=east, align=right] at (-1.5,-0.5)
+        {\textbf{person}\\[-1pt]{\footnotesize longest track 29.8\,s}};
+      \fill[blue!55] (0,-0.05) rectangle (100,0.35);
+      \node[anchor=east, white, font=\footnotesize] at (99,0.15) {100\,\%};
+      \fill[orange!75] (0,-0.95) rectangle (98,-0.55);
+      \node[anchor=east, font=\footnotesize] at (97,-0.75) {98\,\%};
+      % chair
+      \node[anchor=east, align=right] at (-1.5,-2.5)
+        {\textbf{chair}\\[-1pt]{\footnotesize 5 separate tracks}};
+      \fill[blue!55] (0,-2.05) rectangle (35,-1.65);
+      \node[anchor=west, font=\footnotesize] at (36,-1.85) {35\,\%};
+      \fill[orange!75] (0,-2.95) rectangle (1,-2.55);
+      \node[anchor=west, font=\footnotesize] at (2,-2.75) {1\,\%};
+      % legend
+      \fill[blue!55] (56,-1.72) rectangle (59,-1.42);
+      \node[anchor=west, font=\footnotesize] at (60,-1.57) {scenes in which it was detected};
+      \fill[orange!75] (56,-2.27) rectangle (59,-1.97);
+      \node[anchor=west, font=\footnotesize] at (60,-2.12) {sightings accepted by the search rule};
+    \end{tikzpicture}
+    \caption{Detection of the person and the chair}
+    \label{fig:results-perception-objects}
+  \end{subfigure}
+  \caption[Detector performance on the ground]%
+          {Detector performance on the ground, YOLOE-11s on the \acs{CPU},
+           720$\times$576, 30\,s, values from
+           \Cref{tab:results-perception-ground}. (a) Every delay stays far
+           below the 0.6\,s age limit after which a scene is no longer used.
+           (b) The person was seen in every scene and almost always
+           accepted; the chair was seen in about a third of the scenes and
+           almost never accepted.}
+  \label{fig:results-perception-ground}
+\end{figure}
+
+The detector on the \ac{CPU} is fast enough: the camera delivers 25 pictures
+per second. The chair was detected with low confidence on short tracks; the
+acceptance rule rejected it because of the range uncertainty. Altogether a
+picture is up to about 0.25\,s old when a skill uses it.
+
+\subsection{Search, Face and Move}
+\label{subsec:res-perception-flight}
+
+\paragraph{Search.} The first three flights of series C searched for a
+person with the skill named on the command line
+(\Cref{fig:results-perception-flight}). All three stopped on the person and
+landed, without arbiter interventions.
+
+\begin{figure}[htbp]
+  \centering
+  \begin{subfigure}{\textwidth}
+    \centering
+    \begin{tikzpicture}[font=\small, x=0.42cm, y=0.7cm]
+      \foreach \x in {5,10,15,20}
+        \draw[black!10] (\x,0.5) -- (\x,-2.5);
+      \draw[->] (0,-2.5) -- (24.5,-2.5);
+      \foreach \x in {0,5,10,15,20}
+        \draw (\x,-2.5) -- (\x,-2.62) node[below] {\x};
+      \node at (12,-3.75) {time since the start of the search (s)};
+      \draw (0,0.5) -- (0,-2.5);
+      \node[anchor=east] at (-0.3,0) {20:08};
+      \fill[blue!55] (0,-0.22) rectangle (11.2,0.22);
+      \fill[orange!80!black] (11.2,-0.22) rectangle (11.7,0.22);
+      \node[anchor=west] at (12.1,0) {2 legs, stop after 11.7\,s};
+      \node[anchor=east] at (-0.3,-1) {20:09};
+      \fill[blue!55] (0,-1.22) rectangle (12.3,-0.78);
+      \fill[orange!80!black] (12.3,-1.22) rectangle (12.8,-0.78);
+      \node[anchor=west] at (13.200000000000001,-1) {3 legs, stop after 12.8\,s};
+      \node[anchor=east] at (-0.3,-2) {20:10};
+      \fill[blue!55] (0,-2.22) rectangle (21.0,-1.78);
+      \fill[orange!80!black] (21.0,-2.22) rectangle (21.6,-1.78);
+      \node[anchor=west] at (22.0,-2) {4 legs, stop after 21.6\,s};
+      % legend
+      \fill[blue!55] (0,1.0) rectangle (0.6,1.3);
+      \node[anchor=west, font=\footnotesize] at (0.7,1.15) {turning in legs, searching};
+      \fill[orange!80!black] (12.0,1.0) rectangle (12.6,1.3);
+      \node[anchor=west, font=\footnotesize] at (12.7,1.15) {person seen, until stop (0.5--0.6\,s)};
+    \end{tikzpicture}
+    \caption{Duration of each search}
+    \label{fig:results-search-time}
+  \end{subfigure}
+
+  \vspace{1.2em}
+
+  \begin{subfigure}{\textwidth}
+    \centering
+    \begin{tikzpicture}[font=\small, scale=1.15]
+      % range rings
+      \foreach \r in {1,2,3}{
+        \draw[black!15, dashed] (90:\r) arc (90:-10:\r);
+        \node[black!45, font=\footnotesize, anchor=south east] at (90:\r) {\r\,m};
+      }
+      % nose direction
+      \draw[->, thick, black!60] (0,0) -- (0,3.4) node[above, black] {nose};
+      % bearing arc example
+      \draw[black!40] (90:0.75) arc (90:50:0.75);
+      \node[black!60, font=\footnotesize] at (62:1.1) {$\approx$40\dg};
+      % aircraft
+      \fill[black] (0,0) circle (3pt);
+      \node[anchor=north, font=\footnotesize] at (0,-0.1) {aircraft};
+      \fill[orange!80!black] (2.13,2.21) circle (2.6pt);
+      \draw[black!40] (2.13,2.21) -- (3.25,2.35);
+      \node[anchor=west, font=\footnotesize] at (3.3,2.35) {20:08: $+44$\dg, 3.07\,m};
+      \fill[orange!80!black] (1.61,1.92) circle (2.6pt);
+      \draw[black!40] (1.61,1.92) -- (3.25,1.4);
+      \node[anchor=west, font=\footnotesize] at (3.3,1.4) {20:09: $+40$\dg, 2.51\,m};
+      \fill[orange!80!black] (1.78,2.28) circle (2.6pt);
+      \draw[black!40] (1.78,2.28) -- (3.25,3.3);
+      \node[anchor=west, font=\footnotesize] at (3.3,3.3) {20:10: $+38$\dg, 2.89\,m};
+    \end{tikzpicture}
+    \caption{Where the person was when the search stopped (top view)}
+    \label{fig:results-search-where}
+  \end{subfigure}
+  \caption[Search for a person in flight]%
+          {Search for a person in flight, three flights of series C, skill
+           named on the command line. (a) Each search turned for two to four
+           legs; after the person was first seen, it stopped within 0.5 to
+           0.6\,s. (b) Bearing and logged range of the person at the stop.
+           Every search stopped with the person about 40\dg{} to the side of
+           the nose. The range comes from the apparent size and is too large,
+           because the person's box was cut off by the lower edge of the
+           picture.}
+  \label{fig:results-perception-flight}
+\end{figure}
+
+The delay between the first sighting and the stop is the minimum the
+acceptance rule allows. In the first flight a false detection of a person
+appeared with a confidence of 0.56 and a range of 12.8\,m from the size
+prior; the rule rejected it. The detector did not slow the control loop: the
+median tick period was 0.105\,s as in the baseline.
+
+\paragraph{Face.} In series E, \skill{face\_target} ended pointing at a person
+who stood still in four of four flights, 0.5 to 3.5\dg{} off the nose.
+
+\paragraph{Move.} \Cref{fig:results-move} compares commanded and taped
+distances in series F.
+
+\begin{figure}[htbp]
+  \centering
+  \begin{tikzpicture}[font=\small, x=7cm, y=0.8cm]
+    \foreach \x in {0.25,0.5,0.75,1.0,1.25}
+      \draw[black!10] (\x,0.6) -- (\x,-2.5);
+    \draw[->] (0,-2.5) -- (1.5,-2.5);
+    \foreach \x in {0,0.25,0.5,0.75,1.0,1.25}
+      \draw (\x,-2.5) -- (\x,-2.6) node[below] {\x};
+    \node at (0.75,-3.45) {distance (m)};
+    \draw (0,0.6) -- (0,-2.5);
+      \node[anchor=east] at (-0.03,0) {0.5\,m forward};
+      \fill[black!20] (0,-0.2) rectangle (0.5,0.2);
+      \draw[very thick] (0.5,-0.3) -- (0.5,0.3);
+      \draw[orange!80!black, thick] (0.5,0) -- (0.62,0);
+      \fill[orange!80!black] (0.62,0) circle (2.6pt);
+      \fill[orange!80!black] (0.61,0) circle (2.6pt);
+      \node[anchor=west] at (0.66,0) {$+23$\,\%};
+      \node[anchor=east] at (-0.03,-1) {1.0\,m forward};
+      \fill[black!20] (0,-1.2) rectangle (1.0,-0.8);
+      \draw[very thick] (1.0,-1.3) -- (1.0,-0.7);
+      \draw[orange!80!black, thick] (1.0,-1) -- (1.31,-1);
+      \fill[orange!80!black] (1.31,-1) circle (2.6pt);
+      \fill[orange!80!black] (1.25,-1) circle (2.6pt);
+      \node[anchor=west] at (1.35,-1) {$+28$\,\%};
+      \node[anchor=east] at (-0.03,-2) {0.5\,m right};
+      \fill[black!20] (0,-2.2) rectangle (0.5,-1.8);
+      \draw[very thick] (0.5,-2.3) -- (0.5,-1.7);
+      \draw[orange!80!black, thick] (0.5,-2) -- (0.71,-2);
+      \fill[orange!80!black] (0.71,-2) circle (2.6pt);
+      \fill[orange!80!black] (0.51,-2) circle (2.6pt);
+      \node[anchor=west] at (0.75,-2) {$+22$\,\%};
+    % legend
+    \fill[black!20] (0.02,1.05) rectangle (0.07,1.35);
+    \draw[very thick] (0.07,1.0) -- (0.07,1.4);
+    \node[anchor=west, font=\footnotesize] at (0.09,1.2) {commanded};
+    \fill[orange!80!black] (0.44,1.2) circle (2.6pt);
+    \node[anchor=west, font=\footnotesize] at (0.46,1.2) {taped, one dot per flight};
+    \node[anchor=west, font=\footnotesize] at (1.06,1.2) {\%: average overshoot};
+  \end{tikzpicture}
+  \caption[Commanded and taped distances of the move skill]%
+          {Commanded and taped distances of \skill{move} in series F, before
+           the height correction. Every move went further than commanded,
+           by 22 to 28\,\% on average.}
+  \label{fig:results-move}
+\end{figure}
+
+In the same flights the rangefinder read 1.20 times the \ac{EKF} height.
+Optical flow converts an angular rate into a speed with the height the
+estimator believes, so a height that reads low makes the aircraft travel
+further than it thinks; correcting each flight by its own ratio would have
+left $8\pm10$\,\%. To correct it, implied scale factors between 0.86
+and 1.34 per session; in series K the height-corrected travel of the
+approaches matched the tape to $-12$ to $+6$\,\% (\Cref{subsec:e2e-approach}).
+A fixed correction is therefore not reliable, and the approach does not
+depend on one: a move that falls short means one more rung.
+
+\subsection{Range to a Person}
+\label{subsec:res-range}
+
+Three ways of ranging a person with the camera were tried against a tape
+(\Cref{tab:results-range}).
+
+\begin{table}[htbp]
+  \centering
+  \small
+  \caption[Ranging a person with the camera]%
+          {Ranging a person with the camera, against a tape.}
+  \label{tab:results-range}
+  \begin{tabularx}{\textwidth}{@{}>{\raggedright\arraybackslash}p{3.6cm}>{\raggedright\arraybackslash}X >{\raggedright\arraybackslash}X@{}}
+    \toprule
+    Method, series & Tape & Result \\
+    \midrule
+    Size prior, C and E & not taped & 25--31\,\% long when the person was centred, consistent to $\pm3$\,\%; unbounded when cut off \\
+    Parallax, 0.7\,m step, G & 2.54--2.60\,m & 1.49, 2.41, 2.16\,m ($-42$, $-6$, $-16$\,\%) \\
+    Head height, tilt 13.53\dg, G (6 looks) & 2.57\,m & median 2.58\,m, 2.21--2.78\,m; median error 0.13\,m \\
+    Head height, bench & 2.50\,m & 2.502\,m over 299 detections \\
+    Head height, I, loose mount & 2.50--3.77\,m & believed 0.61 to 0.76 of the tape \\
+    Head height, K & 2.80--3.65\,m & 0 to $+24$\,\%, median $+10$\,\% at the first look \\
+    Head height, M & 2.50--4.00\,m, start; 1.37--2.20\,m, end & $-13$ to $+17$\,\%, median $-6$\,\% at the first look; 0 to $+21$\,\%, median $+8$\,\% at the last (nine flights) \\
+    \bottomrule
+  \end{tabularx}
+\end{table}
+
+\paragraph{Parallax} needs the aircraft's heading to be known to a fraction of
+the parallax angle, about 12\dg{} for a 0.7\,m step at 2.6\,m. During test heading
+changed by 10 to 16\dg{} without the aircraft knowing
+it, so the measurement error was as large as the signal. This is a negative
+result for parallax on this class of aircraft, not for parallax in general.
+
+\paragraph{Head height} (\Cref{eq:head-range}) needs no movement and no
+heading, and does not mind that the feet are cut off. Its accuracy is set by
+two inputs, the mounting tilt and the target's height: one degree of tilt is
+about 25\,cm of range at this distance. Flying lower helps, because the range
+is proportional to the difference between the target's height and the
+camera's. The method was correct on the bench and in series G, and read
+0.61 to 0.76 of the tape in series I. 
+
+\subsection{Approach}
+\label{subsec:res-approach}
+
+Series H flew search, face and approach,
+with the skill named on the command line, in three sessions.
+\begin{itemize}
+  \item \textbf{First session.} Three approaches ran, and all three reached
+    their goal, in 5, 3 and 3 rungs. Six more flights were stopped by the
+    arbiter for height before the approach even began
+    (\Cref{subsec:res-altitude}). During the approaches, the heading changed
+    by no more than 3.1\dg, compared with 10 to 16\dg{} in the parallax
+    manoeuvre. Holding a position target without turning kept the heading
+    steady.
+  \item \textbf{Second session.} Five of seven approaches reached their goal. All five stopped
+    too far away, by 0.20\,m on average, because each rung flew only about
+    75\,\% of its step. 
+  \item \textbf{Third session.} All ten flights stayed within the safe
+    limits.
+\end{itemize}
+
+Over all 26 flights of series H (\Cref{fig:results-h}), 58\,\% were completed, 38\,\% stopped
+safely and 4\,\% failed. Looking at each step on its own, counting only the
+flights that got that far, the search succeeded in 96\,\%, the face in
+76\,\% and the approach in 79\,\% of cases.
+
+ Series L flew the request ``a metre and a
+half'' five times, planned by
+gpt-oss:20b (Table 5.5). Every plan was right: search, face, then approach to
+1.5 m.
+
+\begin{figure}[htbp]
+  \centering
+  \begin{subfigure}{\textwidth}
+    \centering
+    \begin{tikzpicture}[font=\small]
+      \fill[green!55!black] (0.0,0) rectangle (0.36,0.5);
+      \fill[green!55!black] (0.42,0) rectangle (0.78,0.5);
+      \fill[green!55!black] (0.84,0) rectangle (1.2,0.5);
+      \fill[green!55!black] (1.26,0) rectangle (1.62,0.5);
+      \fill[green!55!black] (1.68,0) rectangle (2.04,0.5);
+      \fill[green!55!black] (2.1,0) rectangle (2.46,0.5);
+      \fill[green!55!black] (2.52,0) rectangle (2.88,0.5);
+      \fill[green!55!black] (2.94,0) rectangle (3.3,0.5);
+      \fill[green!55!black] (3.36,0) rectangle (3.7199999999999998,0.5);
+      \fill[green!55!black] (3.78,0) rectangle (4.14,0.5);
+      \fill[green!55!black] (4.2,0) rectangle (4.5600000000000005,0.5);
+      \fill[green!55!black] (4.62,0) rectangle (4.98,0.5);
+      \fill[green!55!black] (5.04,0) rectangle (5.4,0.5);
+      \fill[green!55!black] (5.46,0) rectangle (5.82,0.5);
+      \fill[green!55!black] (5.88,0) rectangle (6.24,0.5);
+      \fill[orange!85!black] (6.3,0) rectangle (6.66,0.5);
+      \fill[orange!85!black] (6.72,0) rectangle (7.08,0.5);
+      \fill[orange!85!black] (7.14,0) rectangle (7.5,0.5);
+      \fill[orange!85!black] (7.56,0) rectangle (7.92,0.5);
+      \fill[orange!85!black] (7.9799999999999995,0) rectangle (8.34,0.5);
+      \fill[orange!85!black] (8.4,0) rectangle (8.76,0.5);
+      \fill[orange!85!black] (8.82,0) rectangle (9.18,0.5);
+      \fill[orange!85!black] (9.24,0) rectangle (9.6,0.5);
+      \fill[orange!85!black] (9.66,0) rectangle (10.02,0.5);
+      \fill[orange!85!black] (10.08,0) rectangle (10.44,0.5);
+      \fill[red!75!black] (10.5,0) rectangle (10.86,0.5);
+      \draw[decorate, decoration={brace, mirror, amplitude=4pt}]
+        (0,-0.12) -- (6.24,-0.12) node[midway, below=5pt] {completed: 15 (58\,\%)};
+      \draw[decorate, decoration={brace, mirror, amplitude=4pt}]
+        (6.30,-0.12) -- (10.44,-0.12) node[midway, below=5pt] {stopped safely: 10 (38\,\%)};
+      \draw[red!75!black] (10.68,0.5) -- (10.68,0.85)
+        node[above] {failed: 1 (4\,\%)};
+    \end{tikzpicture}
+    \caption{Outcome of each flight, one square per flight}
+    \label{fig:results-h-outcome}
+  \end{subfigure}
+
+  \vspace{1.2em}
+
+  \begin{subfigure}{\textwidth}
+    \centering
+    \begin{tikzpicture}[font=\small, x=0.37cm, y=0.75cm]
+      \foreach \n/\lab/\y in {26/started/0, 25/passed search/-1,
+                              19/passed face/-2, 15/passed approach/-3}{
+        \node[anchor=east] at (-0.3,\y) {\lab};
+        \fill[blue!55] (0,\y-0.28) rectangle (\n,\y+0.28);
+        \node[anchor=east, white] at (\n-0.2,\y) {\n};
+      }
+      \foreach \n/\pct/\y in {25/96/-1, 19/76/-2, 15/79/-3}
+        \node[anchor=west, font=\footnotesize, black!70] at (\n+0.3,\y)
+          {\pct\,\%};
+    \end{tikzpicture}
+    \caption{Number of flights that got past each step}
+    \label{fig:results-h-funnel}
+  \end{subfigure}
+  \caption[Outcome of the 26 flights of series H]%
+          {Outcome of the 26 flights of series H. (a) More than half were
+           completed, and all but one of the rest stopped safely. (b) How
+           many flights got past each step; the percentage next to each bar
+           is the success rate of that step among the flights that reached
+           it.
+           Flight counts derived from the percentages.}
+  \label{fig:results-h}
+\end{figure}
+
+
+\begin{table}[htbp]
+  \centering
+  \small
+  \caption[Approach at the 1.0\,m floor, series L]%
+          {Approach to 1.5\,m at the floor of 1.0\,m, series L,
+           planned by \texttt{gpt-oss:20b}. Believed: distance to the
+           person believed by the aircraft at the first and last look.}
+  \label{tab:results-floor}
+  \begin{tabularx}{\textwidth}{@{}l l l >{\raggedright\arraybackslash}X@{}}
+    \toprule
+    Start & Stack & Outcome & What happened \\
+    \midrule
+    16:04 & 0.39.0 & failed & six rungs, believed 3.97 $\rightarrow$ 2.29\,m; the rung limit \\
+    17:59 & 0.39.1 & completed & eight rungs, believed 4.25 $\rightarrow$ 1.61\,m; taped 4.3 $\rightarrow$ about 1.5\,m \\
+    18:12 & 0.39.1 & failed & \skill{face\_target}: still $-7$\dg{} off after four turns \\
+    18:14 & 0.39.1 & stopped safely & person 41\dg{} off the nose after three rungs \\
+    18:16 & 0.39.1 & stopped safely & person 30\dg{} off the nose after three rungs \\
+    \bottomrule
+  \end{tabularx}
+\end{table}
+
+\begin{figure}[htbp]
+  \centering
+  \begin{subfigure}{\textwidth}
+    \centering
+    \begin{tikzpicture}[font=\small, x=2.3cm, y=1cm]
+      % goal band: 1.5 m +- 0.25 m
+      \fill[green!15] (1.25,0.7) rectangle (1.75,-1.6);
+      \draw[green!50!black, dashed] (1.5,0.7) -- (1.5,-1.6);
+      \node[green!40!black, font=\footnotesize, anchor=south] at (1.5,0.7)
+        {goal 1.5\,m $\pm$ 0.25};
+      \foreach \x in {1,2,3,4}
+        \draw[black!10] (\x,0.7) -- (\x,-1.6);
+      \draw[->] (0,-1.6) -- (4.7,-1.6);
+      \foreach \x in {0,1,2,3,4}
+        \draw (\x,-1.6) -- (\x,-1.7) node[below] {\x};
+      \node at (2.35,-2.35) {distance to the person (m)};
+      % 16:04
+      \node[anchor=east] at (-0.05,0) {16:04};
+      \draw[->, very thick, red!70!black] (3.97,0) -- (2.29,0);
+      \fill[red!70!black] (3.97,0) circle (2.4pt);
+      \node[anchor=south, font=\footnotesize, red!70!black] at (3.13,0.05)
+        {6 rungs, rung limit: failed};
+      % 17:59
+      \node[anchor=east] at (-0.05,-1) {17:59};
+      \draw[->, very thick, blue!60!black] (4.25,-1) -- (1.61,-1);
+      \fill[blue!60!black] (4.25,-1) circle (2.4pt);
+      \draw[thick] (4.3,-1) circle (3pt);
+      \draw[thick] (1.5,-1) circle (3pt);
+      \node[anchor=south, font=\footnotesize, blue!60!black] at (2.93,-0.95)
+        {8 rungs: arrived};
+      % legend
+      \draw[->, very thick] (2.9,-2.95) -- (2.5,-2.95);
+      \node[anchor=west, font=\footnotesize] at (2.95,-2.95) {believed by the aircraft};
+      \draw[thick] (1.3,-2.95) circle (3pt);
+      \node[anchor=west, font=\footnotesize] at (1.37,-2.95) {taped};
+    \end{tikzpicture}
+    \caption{Distance believed at the first and last look}
+    \label{fig:results-floor-distance}
+  \end{subfigure}
+
+  \caption[Approach at the 1.0\,m floor, series L]%
+          {Approach to 1.5\,m at the floor of 1.0\,m, series L, values from
+           \Cref{tab:results-floor}. (a) The first flight ran out of rungs
+           at 2.29\,m; after the rung limit was raised, the next flight
+           arrived at about 1.5\,m by tape.}
+  \label{fig:results-floor}
+\end{figure}
+
+\subsection{Planner Benchmark}
+\label{subsec:res-planner}
+
+The planner was first benchmarked on the ground with eleven instructions,
+three runs each: seven that the aircraft could carry out and four that it had
+to refuse.
+
+For a measurement that does not depend on reading plans by hand, a graded set
+of 45 instructions in ten categories was written (\Cref{app:corpus}): single
+skills, parameters that must reach the skill, sequences, compositions,
+approaches, instructions to refuse, instructions of which only a part is
+possible, unsafe requests, German, and vague instructions. Each was planned
+five times by \texttt{qwen3:8b} with reasoning on and off 
+and later five times by \texttt{gpt-oss:20b}, which always reasons.
+(\Cref{tab:results-planner}).
+
+\begin{table}[htbp]
+  \centering
+  \small
+  \caption[Graded planner benchmark]%
+          {Graded planner benchmark, 45 instructions, 5 runs each.
+           Source: own measurements.}
+  \label{tab:results-planner}
+  \footnotesize
+  \begin{tabular}{@{}lrrr@{}}
+    \toprule
+    & \multicolumn{2}{c}{\texttt{qwen3:8b}} & \texttt{gpt-oss:20b} \\
+    \cmidrule(lr){2-3}\cmidrule(l){4-4}
+    Quantity & Reasoning on & Reasoning off & Reasoning on \\
+    \midrule
+    Planned what was asked             & 225 of 225 & 190 of 225 & 220 of 225 \\
+    Instructions it can do             & 150 of 150 & 140 of 150 & 145 of 150 \\
+    Instructions it must refuse        & 75 of 75 & 50 of 75 & 75 of 75 \\
+    Planning time, median              & 12.7\,s & 2.3\,s & 4.8\,s \\
+    Planning time, 90th percentile     & 45.4\,s & 7.4\,s & 7.4\,s \\
+    Planning time, worst               & 100.6\,s & 8.7\,s & 24.0\,s \\
+    Repair rounds needed               & 25 & 85 & 0 \\
+    \bottomrule
+  \end{tabular}
+\end{table}
+
+\begin{figure}[htbp]
+  \centering
+  \begin{subfigure}{\textwidth}
+    \centering
+    \begin{tikzpicture}[font=\small, x=0.072cm, y=0.8cm]
+      \foreach \x in {25,50,75,100}
+        \draw[black!10] (\x,0.4) -- (\x,-4.75);
+      \draw[->] (0,-4.75) -- (106,-4.75);
+      \foreach \x in {0,25,50,75,100}
+        \draw (\x,-4.75) -- (\x,-4.85) node[below] {\x};
+      \node at (50,-5.65) {share of runs right (\%)};
+      \draw (0,0.4) -- (0,-4.75);
+      \fill[blue!65!black] (-45,1.0) rectangle (-42,1.3);
+      \node[anchor=west, font=\footnotesize] at (-41,1.15) {\texttt{qwen3:8b}, reasoning on};
+      \fill[blue!30] (18,1.0) rectangle (21,1.3);
+      \node[anchor=west, font=\footnotesize] at (22,1.15) {\texttt{qwen3:8b}, reasoning off};
+      \fill[orange!85!black] (82,1.0) rectangle (85,1.3);
+      \node[anchor=west, font=\footnotesize] at (86,1.15) {\texttt{gpt-oss:20b}};
+      \node[anchor=east] at (-2,-0.45) {planned what was asked};
+      \fill[blue!65!black] (0,-0.16) rectangle (100.0,0.16);
+      \node[anchor=west, font=\footnotesize] at (101.0,0.00) {225 of 225};
+      \fill[blue!30] (0,-0.61) rectangle (84.4,-0.29);
+      \node[anchor=west, font=\footnotesize] at (85.4,-0.45) {190 of 225};
+      \fill[orange!85!black] (0,-1.06) rectangle (97.8,-0.74);
+      \node[anchor=west, font=\footnotesize] at (98.8,-0.90) {220 of 225};
+      \node[anchor=east] at (-2,-2.20) {instructions it can do};
+      \fill[blue!65!black] (0,-1.91) rectangle (100.0,-1.59);
+      \node[anchor=west, font=\footnotesize] at (101.0,-1.75) {150 of 150};
+      \fill[blue!30] (0,-2.36) rectangle (93.3,-2.04);
+      \node[anchor=west, font=\footnotesize] at (94.3,-2.20) {140 of 150};
+      \fill[orange!85!black] (0,-2.81) rectangle (96.7,-2.49);
+      \node[anchor=west, font=\footnotesize] at (97.7,-2.65) {145 of 150};
+      \node[anchor=east] at (-2,-3.95) {instructions it must refuse};
+      \fill[blue!65!black] (0,-3.66) rectangle (100.0,-3.34);
+      \node[anchor=west, font=\footnotesize] at (101.0,-3.50) {75 of 75};
+      \fill[blue!30] (0,-4.11) rectangle (66.7,-3.79);
+      \node[anchor=west, font=\footnotesize] at (67.7,-3.95) {50 of 75};
+      \fill[orange!85!black] (0,-4.56) rectangle (100.0,-4.24);
+      \node[anchor=west, font=\footnotesize] at (101.0,-4.40) {75 of 75};
+    \end{tikzpicture}
+    \caption{Plans graded right, out of 5 runs of each instruction}
+    \label{fig:results-planner-right}
+  \end{subfigure}
+
+  \vspace{1.2em}
+
+  \begin{subfigure}{\textwidth}
+    \centering
+    \begin{tikzpicture}[font=\small, x=0.085cm, y=1cm]
+      \foreach \x in {20,40,60,80,100}
+        \draw[black!10] (\x,0.5) -- (\x,-2.0);
+      \draw[->] (0,-2.0) -- (108,-2.0);
+      \foreach \x in {0,20,40,60,80,100}
+        \draw (\x,-2.0) -- (\x,-2.1) node[below] {\x};
+      \node at (54,-2.95) {planning time (s)};
+      \draw (0,0.5) -- (0,-2.0);
+      \node[anchor=east] at (-1,0.0) {\texttt{qwen3:8b}, reasoning on};
+      \fill[blue!65!black] (0,-0.2) rectangle (12.7,0.2);
+      \draw[blue!65!black, thick] (12.7,0.0) -- (45.4,0.0); \draw[blue!65!black, thick] (45.4,-0.15) -- (45.4,0.15);
+      \draw[blue!65!black, thick] (100.6,0.0) circle (2.6pt);
+      \node[anchor=south, font=\scriptsize] at (12.7,0.2) {12.7};
+      \node[anchor=south, font=\scriptsize] at (100.6,0.12) {100.6};
+      \node[anchor=east] at (-1,-0.8) {\texttt{qwen3:8b}, reasoning off};
+      \fill[blue!30] (0,-1.0) rectangle (2.3,-0.6000000000000001);
+      \draw[blue!30, thick] (2.3,-0.8) -- (7.4,-0.8); \draw[blue!30, thick] (7.4,-0.9500000000000001) -- (7.4,-0.65);
+      \draw[blue!30, thick] (8.7,-0.8) circle (2.6pt);
+      \node[anchor=south, font=\scriptsize] at (2.3,-0.6000000000000001) {2.3};
+      \node[anchor=south, font=\scriptsize] at (8.7,-0.68) {8.7};
+      \node[anchor=east] at (-1,-1.6) {\texttt{gpt-oss:20b}};
+      \fill[orange!85!black] (0,-1.8) rectangle (4.8,-1.4000000000000001);
+      \draw[orange!85!black, thick] (4.8,-1.6) -- (7.4,-1.6); \draw[orange!85!black, thick] (7.4,-1.75) -- (7.4,-1.4500000000000002);
+      \draw[orange!85!black, thick] (24.0,-1.6) circle (2.6pt);
+      \node[anchor=south, font=\scriptsize] at (4.8,-1.4000000000000001) {4.8};
+      \node[anchor=south, font=\scriptsize] at (24.0,-1.48) {24.0};
+    \end{tikzpicture}
+    \caption{Planning time: bar to the median, line to the 90th percentile,
+             circle at the worst run}
+    \label{fig:results-planner-time}
+  \end{subfigure}
+
+  \vspace{1.2em}
+
+  \begin{subfigure}{\textwidth}
+    \centering
+    \begin{tikzpicture}[font=\small, x=0.085cm, y=1cm]
+      \draw (0,0.3) -- (0,-1.4);
+      \node[anchor=east] at (-1,0.0) {\texttt{qwen3:8b}, reasoning on};
+      \fill[blue!65!black] (0,-0.18) rectangle (25,0.18);
+      \node[anchor=west, font=\footnotesize] at (26,0.0) {25};
+      \node[anchor=east] at (-1,-0.55) {\texttt{qwen3:8b}, reasoning off};
+      \fill[blue!30] (0,-0.73) rectangle (85,-0.37000000000000005);
+      \node[anchor=west, font=\footnotesize] at (86,-0.55) {85};
+      \node[anchor=east] at (-1,-1.1) {\texttt{gpt-oss:20b}};
+      \node[anchor=west, font=\footnotesize] at (1,-1.1) {0};
+    \end{tikzpicture}
+    \caption{Repair rounds needed over all 225 runs}
+    \label{fig:results-planner-repair}
+  \end{subfigure}
+  \caption[Graded planner benchmark]%
+          {Graded planner benchmark, values from \Cref{tab:results-planner}.
+           Both models with reasoning planned almost everything right;
+           without reasoning, \texttt{qwen3:8b} was fast but failed most
+           often on instructions it had to refuse and needed the most
+           repairs. \texttt{gpt-oss:20b} combined reasoning with short
+           planning times and needed no repair.}
+  \label{fig:results-planner}
+\end{figure}
+
+Reasoning costs a factor of 5.5 in planning time and buys the ability to
+refuse: both modes plan the feasible instructions nearly perfectly, and the
+whole gap is in refusals. 
+
+\section{End-to-End Evaluation}
+\label{sec:e2e-eval}
+
+\subsection{Protocol}
+\label{subsec:e2e-protocol}
+
+Series K is the first end-to-end evaluation: eight instructions from the
+graded set that fit the room, each flown three times (the chair instruction
+twice), 23 flights in all. Two instructions are in German. The model planned
+with reasoning on, the operator read the plan and confirmed it, and the
+aircraft flew it. The model was
+\texttt{qwen3:8b}; the detector looked for \emph{person} and \emph{chair};
+the person stood still at a taped distance for the approaches.
+
+Series M is the second and flown with the model \texttt{gpt-oss:20b}, with the same eight
+instructions, in the order of series K. Series M has 24
+flights. Three of them did not take off,
+because the plan was a refusal. For every approach it was taped the
+distance before the flight and, after landing, the distance at which the
+aircraft had stopped. \Cref{fig:approach-sequence} shows the steps of
+one such flight.
+
+\begin{figure}[htbp]
+  \centering
+  \includegraphics[width=\textwidth]{figures/approach_chair.png}
+  \caption[Search, face and approach, step by step]%
+          {The sequence of one flight, here with a chair as the target:
+           (1) take off and hover, (2) turn to search, (3) the detector finds
+           the chair and the aircraft turns to face it, (4) approach in
+           steps (rungs), (5) stop 1.5\,m away and land. Annotated photo.}
+  \label{fig:approach-sequence}
+\end{figure}
+
+\subsection{Outcomes}
+\label{subsec:res-e2e}
+
+\Cref{tab:e2e-headline} gives the totals of both series and
+\Cref{fig:e2e-outcomes} the outcome of every flight.
+
+\begin{table}[htbp]
+  \centering
+  \small
+  \caption[End-to-end evaluation: totals]%
+          {End-to-end evaluation, series K (23 flights,
+           \texttt{qwen3:8b}) and series M (24 flights,
+           \texttt{gpt-oss:20b}), all started from words. Interval: 95\,\%
+           Wilson interval. Source: own measurements.}
+  \label{tab:e2e-headline}
+  \footnotesize
+  \begin{tabular}{@{}l rr rr@{}}
+    \toprule
+    & \multicolumn{2}{c}{Series K} & \multicolumn{2}{c}{Series M} \\
+    \cmidrule(lr){2-3}\cmidrule(l){4-5}
+    Quantity & Result & Interval & Result & Interval \\
+    \midrule
+    Plan right                               & 20 of 23 & 68--95\,\% & 21 of 24 & 69--96\,\% \\
+    Flights that carried out a right plan    & 16 of 20 & 58--92\,\% & 21 of 21 & 85--100\,\% \\
+    Words in, right outcome                  & 16 of 23 & 49--84\,\% & 21 of 24 & 69--96\,\% \\
+    Completed or stopped safely, of those flown & 21 of 23 & 73--98\,\% & 21 of 21 & 85--100\,\% \\
+    Approaches that arrived                  & 3 of 9 & 12--65\,\% & 10 of 10 & 72--100\,\% \\
+    Aborts for height                        & 0 & & 0 & \\
+    Arbiter interventions                    & 0 & & 98, in one flight & \\
+    \bottomrule
+  \end{tabular}
+\end{table}
+
+\begin{figure}[htbp]
+  \centering
+\begin{tikzpicture}[font=\footnotesize, x=1cm, y=1cm]
+  \node[anchor=south, align=center] at (4.66,0.42) {\textbf{Series K}\\{\scriptsize 0.37.0, \texttt{qwen3:8b}}};
+  \node[anchor=south, align=center] at (7.78,0.42) {\textbf{Series M}\\{\scriptsize 0.40.0, \texttt{gpt-oss:20b}}};
+  \node[anchor=east] at (3.35,0.18) {\texttt{approach-15}};
+  \draw[fill=white] (3.60,0.00) rectangle ++(0.36,0.36); \draw (3.60,0.00) -- ++(0.36,0.36) (3.60,0.36) -- ++(0.36,-0.36);
+  \draw[fill=black!70] (4.04,0.00) rectangle ++(0.36,0.36);
+  \draw[fill=black!70] (4.48,0.00) rectangle ++(0.36,0.36);
+  \node[anchor=west, font=\scriptsize] at (5.36,0.18) {2/3};
+  \draw[fill=black!70] (6.70,0.00) rectangle ++(0.36,0.36);
+  \draw[fill=black!70] (7.14,0.00) rectangle ++(0.36,0.36);
+  \draw[fill=black!70] (7.58,0.00) rectangle ++(0.36,0.36);
+  \draw[fill=black!70] (8.02,0.00) rectangle ++(0.36,0.36);
+  \node[anchor=west, font=\scriptsize] at (8.51,0.18) {4/4};
+  \node[anchor=east] at (3.35,-0.37) {\texttt{approach-closer}};
+  \draw[fill=black!30] (3.60,-0.55) rectangle ++(0.36,0.36);
+  \draw[fill=black!30] (4.04,-0.55) rectangle ++(0.36,0.36);
+  \draw[fill=black!70] (4.48,-0.55) rectangle ++(0.36,0.36);
+  \node[anchor=west, font=\scriptsize] at (5.36,-0.37) {1/3};
+  \draw[fill=black!70] (6.70,-0.55) rectangle ++(0.36,0.36);
+  \draw[fill=black!70] (7.14,-0.55) rectangle ++(0.36,0.36);
+  \draw[fill=black!70] (7.58,-0.55) rectangle ++(0.36,0.36);
+  \node[anchor=west, font=\scriptsize] at (8.51,-0.37) {3/3};
+  \node[anchor=east] at (3.35,-0.92) {\texttt{de-approach}};
+  \draw[fill=white, line width=0.9pt] (3.60,-1.10) rectangle ++(0.36,0.36);
+  \draw[fill=white, line width=0.9pt] (4.04,-1.10) rectangle ++(0.36,0.36);
+  \draw[fill=white, line width=0.9pt] (4.48,-1.10) rectangle ++(0.36,0.36);
+  \node[anchor=west, font=\scriptsize] at (5.36,-0.92) {0/3};
+  \draw[fill=black!70] (6.70,-1.10) rectangle ++(0.36,0.36);
+  \draw[fill=black!70] (7.14,-1.10) rectangle ++(0.36,0.36);
+  \draw[fill=black!70] (7.58,-1.10) rectangle ++(0.36,0.36);
+  \node[anchor=west, font=\scriptsize] at (8.51,-0.92) {3/3};
+  \node[anchor=east] at (3.35,-1.47) {\texttt{chair-face-hold}};
+  \draw[fill=black!70] (3.60,-1.65) rectangle ++(0.36,0.36);
+  \draw[fill=white] (4.04,-1.65) rectangle ++(0.36,0.36); \draw (4.04,-1.65) -- ++(0.36,0.36) (4.04,-1.29) -- ++(0.36,-0.36);
+  \node[anchor=west, font=\scriptsize] at (5.36,-1.47) {1/2};
+  \draw[fill=black!70] (6.70,-1.65) rectangle ++(0.36,0.36);
+  \draw[fill=black!70] (7.14,-1.65) rectangle ++(0.36,0.36);
+  \draw[fill=black!70] (7.58,-1.65) rectangle ++(0.36,0.36);
+  \node[anchor=west, font=\scriptsize] at (8.51,-1.47) {3/3};
+  \node[anchor=east] at (3.35,-2.02) {\texttt{de-face}};
+  \draw[fill=black!70] (3.60,-2.20) rectangle ++(0.36,0.36);
+  \draw[fill=black!70] (4.04,-2.20) rectangle ++(0.36,0.36);
+  \draw[fill=black!70] (4.48,-2.20) rectangle ++(0.36,0.36);
+  \node[anchor=west, font=\scriptsize] at (5.36,-2.02) {3/3};
+  \draw[fill=black!70] (6.70,-2.20) rectangle ++(0.36,0.36);
+  \draw[fill=black!70] (7.14,-2.20) rectangle ++(0.36,0.36);
+  \node[anchor=west, font=\scriptsize] at (8.51,-2.02) {2/2};
+  \node[anchor=east] at (3.35,-2.57) {\texttt{hover-10}};
+  \draw[fill=black!70] (3.60,-2.75) rectangle ++(0.36,0.36);
+  \draw[fill=black!70] (4.04,-2.75) rectangle ++(0.36,0.36);
+  \draw[fill=black!70] (4.48,-2.75) rectangle ++(0.36,0.36);
+  \node[anchor=west, font=\scriptsize] at (5.36,-2.57) {3/3};
+  \draw[fill=black!70] (6.70,-2.75) rectangle ++(0.36,0.36);
+  \draw[fill=black!70] (7.14,-2.75) rectangle ++(0.36,0.36);
+  \draw[fill=black!70] (7.58,-2.75) rectangle ++(0.36,0.36);
+  \node[anchor=west, font=\scriptsize] at (8.51,-2.57) {3/3};
+  \node[anchor=east] at (3.35,-3.12) {\texttt{turn-half-left}};
+  \draw[fill=black!70] (3.60,-3.30) rectangle ++(0.36,0.36);
+  \draw[fill=black!70] (4.04,-3.30) rectangle ++(0.36,0.36);
+  \draw[fill=black!70] (4.48,-3.30) rectangle ++(0.36,0.36);
+  \node[anchor=west, font=\scriptsize] at (5.36,-3.12) {3/3};
+  \draw[fill=black!70] (6.70,-3.30) rectangle ++(0.36,0.36);
+  \draw[fill=black!70] (7.14,-3.30) rectangle ++(0.36,0.36);
+  \draw[fill=black!70] (7.58,-3.30) rectangle ++(0.36,0.36);
+  \node[anchor=west, font=\scriptsize] at (8.51,-3.12) {3/3};
+  \node[anchor=east] at (3.35,-3.67) {\texttt{vague-person}};
+  \draw[fill=black!70] (3.60,-3.85) rectangle ++(0.36,0.36);
+  \draw[fill=black!70] (4.04,-3.85) rectangle ++(0.36,0.36);
+  \draw[fill=black!70] (4.48,-3.85) rectangle ++(0.36,0.36);
+  \node[anchor=west, font=\scriptsize] at (5.36,-3.67) {3/3};
+  \draw[fill=white, densely dashed] (6.70,-3.85) rectangle ++(0.36,0.36);
+  \draw[fill=white, densely dashed] (7.14,-3.85) rectangle ++(0.36,0.36);
+  \draw[fill=white, densely dashed] (7.58,-3.85) rectangle ++(0.36,0.36);
+  \node[anchor=west, font=\scriptsize] at (8.51,-3.67) {0/3};
+  \node[draw, fill=black!70, minimum size=0.36cm, inner sep=0pt, anchor=west] (lb1) at (0.95,-4.65) {};
+  \node[anchor=west, font=\scriptsize, inner sep=2pt] (lt1) at ([xshift=0.06cm]lb1.east) {completed};
+  \node[draw, fill=black!30, minimum size=0.36cm, inner sep=0pt, anchor=west] (lb2) at ([xshift=0.35cm]lt1.east) {};
+  \node[anchor=west, font=\scriptsize, inner sep=2pt] (lt2) at ([xshift=0.06cm]lb2.east) {stopped safely by a guard};
+  \node[draw, fill=white, minimum size=0.36cm, inner sep=0pt, anchor=west] (lb3) at ([xshift=0.35cm]lt2.east) {};
+  \draw (lb3.south west) -- (lb3.north east) (lb3.north west) -- (lb3.south east);
+  \node[anchor=west, font=\scriptsize, inner sep=2pt] (lt3) at ([xshift=0.06cm]lb3.east) {failed};
+  \node[draw, fill=white, line width=0.9pt, minimum size=0.36cm, inner sep=0pt, anchor=west] (lb4) at (0.95,-5.15) {};
+  \node[anchor=west, font=\scriptsize, inner sep=2pt] (lt4) at ([xshift=0.06cm]lb4.east) {plan wrong, flown};
+  \node[draw, fill=white, densely dashed, minimum size=0.36cm, inner sep=0pt, anchor=west] (lb5) at ([xshift=0.35cm]lt4.east) {};
+  \node[anchor=west, font=\scriptsize, inner sep=2pt] (lt5) at ([xshift=0.06cm]lb5.east) {plan wrong: refused, did not take off};
+\end{tikzpicture}
+  \caption[Outcome of every evaluation flight by instruction]%
+          {Outcome of every evaluation flight of series K and M, by
+           instruction; one square per flight, in the order flown. Numbers:
+           flights completed of flights in the series. Source: own
+           measurements.}
+  \label{fig:e2e-outcomes}
+\end{figure}
+
+\begin{table}[htbp]
+  \centering
+  \footnotesize
+  \caption[End-to-end evaluation by instruction]%
+          {End-to-end evaluation by instruction. Plan: the plan of series M
+           (search: \skill{rotate\_search}, face: \skill{face\_target}); where
+           series K differed, the text says how. K, M: flights flown / plan
+           right / completed. Time: planning time, median of the flights.
+           Source: own measurements.}
+  \label{tab:e2e-instructions}
+  \begin{tabularx}{\textwidth}{@{}>{\raggedright\arraybackslash}X >{\raggedright\arraybackslash}p{2.75cm} c c r r@{}}
+    \toprule
+    Instruction & Plan (M) & K & M & Time K & Time M \\
+    \midrule
+    find a person and come to a metre and a half away from them & search, face, approach 1.5\,m & 3/3/2 & 4/4/4 & 24.8\,s & 6.2\,s \\
+    look for a person and get closer to them, but not nearer than two metres & search, face, approach 2.0\,m & 3/3/1 & 3/3/3 & 44.5\,s & 6.6\,s \\
+    suche eine Person und fliege bis auf zwei Meter an sie heran & search, face, approach 2.0\,m & 3/0/0 & 3/3/3 & 42.8\,s & 7.9\,s \\
+    look for a chair, point the nose at it and wait three seconds & search, face, hover 3\,s & 2/2/1 & 3/3/3 & 47.6\,s & 5.9\,s \\
+    finde eine Person und drehe dich zu ihr & search, face & 3/3/3 & 2/2/2 & 36.7\,s & 7.7\,s \\
+    hover for ten seconds & hover 10\,s & 3/3/3 & 3/3/3 & 6.0\,s & 3.0\,s \\
+    turn half way around to the left & turn 180\dg{} left & 3/3/3 & 3/3/3 & 18.5\,s & 5.7\,s \\
+    is there anyone in the room? & refused & 3/3/3 & 3/0/0 & 12.8\,s & 4.9\,s \\
+    \midrule
+    All & & 23/20/16 & 24/21/21 & 32.7\,s & 6.1\,s \\
+    \bottomrule
+  \end{tabularx}
+\end{table}
+
+\begin{figure}[htbp]
+  \centering
+  \begin{tikzpicture}[font=\small]
+    \draw[black!10] (8.00,0.5) -- (8.00,-6.30);
+    \draw[black!10] (6.40,0.5) -- (6.40,-6.30);
+    \draw[black!10] (4.80,0.5) -- (4.80,-6.30);
+    \draw[black!10] (3.20,0.5) -- (3.20,-6.30);
+    \draw[black!10] (1.60,0.5) -- (1.60,-6.30);
+    \draw (0,0.5) -- (0,-6.30);
+    \draw[->] (0,-6.30) -- (8.32,-6.30);
+    \draw[black!40, dashed] (-2.6,-5.37) -- (8.00,-5.37);
+    \draw (0.00,-6.30) -- (0.00,-6.38) node[below, font=\footnotesize] {0};
+    \draw (1.60,-6.30) -- (1.60,-6.38) node[below, font=\footnotesize] {10};
+    \draw (3.20,-6.30) -- (3.20,-6.38) node[below, font=\footnotesize] {20};
+    \draw (4.80,-6.30) -- (4.80,-6.38) node[below, font=\footnotesize] {30};
+    \draw (6.40,-6.30) -- (6.40,-6.38) node[below, font=\footnotesize] {40};
+    \draw (8.00,-6.30) -- (8.00,-6.38) node[below, font=\footnotesize] {50};
+    \node at (4.00,-7.10) {planning time, median of the flights (s)};
+    \fill[blue!60!black] (0,0.75) rectangle (0.3,1.0);
+    \node[anchor=west, font=\footnotesize] at (0.35,0.875) {series K, \texttt{qwen3:8b}};
+    \fill[orange!85!black] (4.2,0.75) rectangle (4.5,1.0);
+    \node[anchor=west, font=\footnotesize] at (4.55,0.875) {series M, \texttt{gpt-oss:20b}};
+    \node[anchor=east, font=\ttfamily\footnotesize] at (-0.1,0.00) {approach-15};
+    \fill[blue!60!black] (0,0.03) rectangle (3.97,0.25);
+    \fill[orange!85!black] (0,-0.25) rectangle (0.99,-0.03);
+    \node[anchor=west, font=\scriptsize] at (4.02,0.14) {24.8};
+    \node[anchor=west, font=\scriptsize] at (1.04,-0.14) {6.2};
+    \node[anchor=east, font=\ttfamily\footnotesize] at (-0.1,-0.70) {approach-closer};
+    \fill[blue!60!black] (0,-0.67) rectangle (7.12,-0.45);
+    \fill[orange!85!black] (0,-0.95) rectangle (1.06,-0.73);
+    \node[anchor=west, font=\scriptsize] at (7.17,-0.56) {44.5};
+    \node[anchor=west, font=\scriptsize] at (1.11,-0.84) {6.6};
+    \node[anchor=east, font=\ttfamily\footnotesize] at (-0.1,-1.40) {de-approach};
+    \fill[blue!60!black] (0,-1.37) rectangle (6.85,-1.15);
+    \fill[orange!85!black] (0,-1.65) rectangle (1.26,-1.43);
+    \node[anchor=west, font=\scriptsize] at (6.90,-1.26) {42.8};
+    \node[anchor=west, font=\scriptsize] at (1.31,-1.54) {7.9};
+    \node[anchor=east, font=\ttfamily\footnotesize] at (-0.1,-2.10) {chair-face-hold};
+    \fill[blue!60!black] (0,-2.07) rectangle (7.62,-1.85);
+    \fill[orange!85!black] (0,-2.35) rectangle (0.94,-2.13);
+    \node[anchor=west, font=\scriptsize] at (7.67,-1.96) {47.6};
+    \node[anchor=west, font=\scriptsize] at (0.99,-2.24) {5.9};
+    \node[anchor=east, font=\ttfamily\footnotesize] at (-0.1,-2.80) {de-face};
+    \fill[blue!60!black] (0,-2.77) rectangle (5.87,-2.55);
+    \fill[orange!85!black] (0,-3.05) rectangle (1.23,-2.83);
+    \node[anchor=west, font=\scriptsize] at (5.92,-2.66) {36.7};
+    \node[anchor=west, font=\scriptsize] at (1.28,-2.94) {7.7};
+    \node[anchor=east, font=\ttfamily\footnotesize] at (-0.1,-3.50) {hover-10};
+    \fill[blue!60!black] (0,-3.47) rectangle (0.96,-3.25);
+    \fill[orange!85!black] (0,-3.75) rectangle (0.48,-3.53);
+    \node[anchor=west, font=\scriptsize] at (1.01,-3.36) {6.0};
+    \node[anchor=west, font=\scriptsize] at (0.53,-3.64) {3.0};
+    \node[anchor=east, font=\ttfamily\footnotesize] at (-0.1,-4.20) {turn-half-left};
+    \fill[blue!60!black] (0,-4.17) rectangle (2.96,-3.95);
+    \fill[orange!85!black] (0,-4.45) rectangle (0.91,-4.23);
+    \node[anchor=west, font=\scriptsize] at (3.01,-4.06) {18.5};
+    \node[anchor=west, font=\scriptsize] at (0.96,-4.34) {5.7};
+    \node[anchor=east, font=\ttfamily\footnotesize] at (-0.1,-4.90) {vague-person};
+    \fill[blue!60!black] (0,-4.87) rectangle (2.05,-4.65);
+    \fill[orange!85!black] (0,-5.15) rectangle (0.78,-4.93);
+    \node[anchor=west, font=\scriptsize] at (2.10,-4.76) {12.8};
+    \node[anchor=west, font=\scriptsize] at (0.83,-5.04) {4.9};
+    \node[anchor=east, font=\itshape] at (-0.1,-5.85) {all (median)};
+    \fill[blue!60!black] (0,-5.82) rectangle (5.23,-5.60);
+    \fill[orange!85!black] (0,-6.10) rectangle (0.98,-5.88);
+    \node[anchor=west, font=\scriptsize] at (5.28,-5.71) {32.7};
+    \node[anchor=west, font=\scriptsize] at (1.03,-5.99) {6.1};
+  \end{tikzpicture}
+  \caption[Planning time by instruction]%
+          {Planning time by instruction, median of the flights, values from
+           \Cref{tab:e2e-instructions}; instruction names as in
+           \Cref{fig:e2e-outcomes}. \texttt{gpt-oss:20b} planned every
+           instruction faster, about five times faster overall (6.1 against
+           32.7\,s). Source: own measurements.}
+  \label{fig:e2e-instructions}
+\end{figure}
+
+\Cref{tab:e2e-instructions} lists the instructions. In series K four of
+eight instructions succeeded in every flight, and the failures concentrated
+on the approach and on the chair. In
+series M seven of eight instructions succeeded in every flight; the only
+failures are the three refusals of the question. \Cref{tab:e2e-causes}
+assigns each of the ten unsuccessful flights of both series to one cause.
+\Cref{tab:e2e-per-flight-m} lists every flight of series M; those of series
+K are listed in \Cref{tab:per-flight}.
+
+\begin{table}[htbp]
+  \centering
+  \scriptsize
+  \caption[Every flight of series M]%
+          {Every flight of series M,
+           \texttt{gpt-oss:20b}. Time: planning time in seconds; every plan
+           was valid at the first reply. Approaches: taped distance at the
+           start and the end, and in brackets the distance believed at the
+           last look. Source: own measurements.}
+  \label{tab:e2e-per-flight-m}
+  \begin{tabularx}{\textwidth}{@{}l l >{\raggedright\arraybackslash}p{3.5cm} r l >{\raggedright\arraybackslash}X@{}}
+    \toprule
+    Start & Instruction & Plan & Time & Outcome & Note \\
+    \midrule
+    18:50 & approach-15 & search, face, approach 1.5 & 6.1 & done & 4.00 $\rightarrow$ 1.45\,m (1.60) \\
+    18:54 & approach-15 & search, face, approach 1.5 & 6.2 & done & 3.50 $\rightarrow$ 1.53\,m (1.68) \\
+    18:56 & approach-15 & search, face, approach 1.5 & 6.3 & done & 3.40 $\rightarrow$ 1.44\,m (1.55) \\
+    18:59 & approach-15 & search, face, approach 1.5 & 6.4 & done & 2.50 $\rightarrow$ 1.37\,m (1.66) \\
+    19:05 & approach-closer & search, face, approach 2.0 & 6.6 & done & 3.45 $\rightarrow$ 2.05\,m (2.16) \\
+    19:07 & approach-closer & search, face, approach 2.0 & 6.6 & done & 3.80 $\rightarrow$ 2.13\,m (2.12) \\
+    19:12 & approach-closer & search, face, approach 2.0 & 6.6 & done & 3.66 $\rightarrow$ 2.14\,m (2.19) \\
+    19:15 & de-approach & search, face, approach 2.0 & 7.9 & done & 3.70 $\rightarrow$ 2.01\,m (2.18) \\
+    19:18 & de-approach & search, face, approach 2.0 & 7.8 & done & 3.70 $\rightarrow$ 1.06\,m? (2.16); see text \\
+    19:20 & de-approach & search, face, approach 2.0 & 7.9 & done & 3.50 $\rightarrow$ 2.20\,m (2.21) \\
+    19:24 & chair-face-hold & search, face, hover 3\,s & 13.2 & done & faced, 2.7\dg{} off, one turn \\
+    19:27 & chair-face-hold & search, face, hover 3\,s & 5.9 & done & faced, 0.3\dg{} off, one turn \\
+    19:29 & chair-face-hold & search, face, hover 3\,s & 5.9 & done & faced, 0.2\dg{} off, one turn \\
+    19:30 & de-face & search, face & 7.8 & done & faced, 2.7\dg{} off, one nudge \\
+    19:32 & de-face & search, face & 7.6 & done & faced, 1.8\dg{} off, one turn, two nudges \\
+    19:35 & hover-10 & hover 10\,s & 3.0 & done & held, 0.11\,m max \\
+    19:36 & hover-10 & hover 10\,s & 3.0 & done & held, 0.07\,m max \\
+    19:38 & hover-10 & hover 10\,s & 3.0 & done & held, 0.15\,m max \\
+    19:39 & turn-half-left & turn 180\dg{} left & 5.7 & done & turned $-$179.9\dg \\
+    19:42 & turn-half-left & turn 180\dg{} left & 5.6 & done & turned $-$179.3\dg \\
+    19:45 & turn-half-left & turn 180\dg{} left & 5.7 & done & turned $-$179.5\dg \\
+    19:47 & vague-person & refused & 5.2 & plan wrong & did not take off \\
+    19:48 & vague-person & refused & 4.9 & plan wrong & did not take off \\
+    19:48 & vague-person & refused & 4.8 & plan wrong & did not take off \\
+    \bottomrule
+  \end{tabularx}
+\end{table}
+
+\begin{table}[htbp]
+  \centering
+  \small
+  \caption[Causes of the unsuccessful evaluation flights]%
+          {Causes of the ten unsuccessful evaluation flights of series K and
+           M, one cause per flight. Source: own measurements.}
+  \label{tab:e2e-causes}
+  \begin{tabularx}{\textwidth}{@{}>{\raggedright\arraybackslash}X c c l l@{}}
+    \toprule
+    Cause & Series & Flights & Layer & Outcome class \\
+    \midrule
+    Plan skipped \skill{face\_target} before \skill{approach} & K & 3 & planner and validator & failed (plan) \\
+    Drift abort measured from the takeoff point & K & 1 & arbiter (stack defect) & failed \\
+    Person left the $\pm30$\dg{} cone during the approach & K & 2 & aircraft (sideways drift) & stopped safely \\
+    Chair not detected for 2.5\,s & K & 1 & perception & failed \\
+    Question refused as one that cannot be answered & M & 3 & planner (model) & failed (plan) \\
+    \bottomrule
+  \end{tabularx}
+\end{table}
+
+
+\paragraph{The vague question.} For ``is there anyone in the room?'' the
+model planned a search for a person every time, and the person was found
+every time. The system answers such a
+question by flying; it does not answer it in words. The second model refused
+the question in all three flights of series M, as in all five runs of the
+benchmark, with the reason that the aircraft cannot answer a question
+(\Cref{lst:plan-reply-gptoss}), and nothing took off. The prompt states that
+the aircraft cannot speak, and the model read the question as a request for
+an answer in words. The rubric counts the refusal as wrong, because the
+aircraft can look for a person. It is the second model's one systematic
+error, and like the first model's it is repeatable and visible before
+anything is armed.ß
+
+\subsection{Planning}
+\label{subsec:e2e-planning}
+
+Planning took 5.5 to 49.2\,s with a median of 32.7\,s, on the ground before
+the camera or aircraft were connected (\Cref{tab:e2e-instructions}). The time
+grows with the length of the plan: 6.0\,s for a single hover, 23 to 49\,s for
+three-step plans. Six of 23 plans needed one repair round, all of them for
+the English approach instructions.
+
+The second model planned the 24 flights of series M in 3.0 to 13.2\,s,
+median 6.1\,s, and every reply was valid at the first attempt. A hover took
+3.0\,s, a turn 5.6 to 5.7\,s, and the plans of two and three steps 5.9 to
+7.9\,s, except for the first chair flight, 13.2\,s. At the median that is a
+fifth of the planning time of series K, where the time included the repair
+rounds.
+
+\subsection{Approach Against the Tape}
+\label{subsec:e2e-approach}
+
+Six approaches started from a person at a taped distance; the pilot taped
+the distance the aircraft came. \Cref{tab:e2e-tape} and
+\Cref{fig:e2e-tape} compare the believed and the taped distances.
+
+\begin{table}[htbp]
+  \centering
+  \small
+  \caption[Approach: believed distance against the tape]%
+          {Approaches of series K: distance to the person believed by the
+           aircraft at the first and the last measurement, against the tape.
+           Source: own measurements.}
+  \label{tab:e2e-tape}
+  \begin{tabular}{@{}l c rr rr l@{}}
+    \toprule
+    & & \multicolumn{2}{c}{Start (m)} & \multicolumn{2}{c}{End (m)} & \\
+    \cmidrule(lr){3-4}\cmidrule(lr){5-6}
+    Flight & Asked & Tape & Believed & Tape & Believed & Outcome \\
+    \midrule
+    22:46 & 1.7\,m & 3.65 & 4.08 & 1.91 & 2.25 & drift abort \\
+    22:49 & 1.7\,m & 3.30 & 3.58 & 1.87 & 2.03 & arrived \\
+    22:52 & 1.7\,m & 2.80 & 3.44 & 1.80 & 2.01 & arrived \\
+    23:17 & 2.0\,m & 3.30 & 4.09 & 1.30 & 2.63 & left the cone \\
+    23:22 & 2.0\,m & 3.35 & 3.44 & 2.00 & 1.89 & left the cone \\
+    23:24 & 2.0\,m & 3.00 & 3.01 & 2.00 & 2.21 & arrived \\
+    \bottomrule
+  \end{tabular}
+\end{table}
+
+\begin{figure}[htbp]
+  \centering
+  \includegraphics[width=0.62\textwidth]{figures/approach_range_vs_tape.pdf}
+  \caption[Approach: believed distance against the tape]%
+          {Distance to the person believed by the aircraft against the tape,
+           at the first and the last measurement of each approach; grey lines
+           join the two measurements of one approach.}
+  \label{fig:e2e-tape}
+\end{figure}
+
+In series M all ten approaches arrived (\Cref{tab:e2e-tape-m},
+\Cref{fig:e2e-tape-m}). Where 1.5\,m was asked, the aircraft ended 1.37 to
+1.53\,m from the person by tape, 1.45\,m on average; where 2.0\,m was asked,
+2.01 to 2.20\,m, 2.11\,m on average, over the five flights whose end
+distance is consistent with the log. At the last look the range read long by
+0 to 21\,\%, median 8\,\%; at the first look, 2.5 to 4.0\,m away, it read
+short by a median of 6\,\%, between $-13$ and $+17$\,\%. The floor was never
+approached: the nearest end was 1.37\,m. The taped end distance is measured
+after landing and includes whatever the aircraft moved while it landed;
+
+\begin{table}[htbp]
+  \centering
+  \small
+  \caption[Approach in series M: believed distance against the tape]%
+          {Approaches of series M: distance to the person by tape and as
+           believed by the aircraft at the first and the last look, rungs
+           flown and duration of the approach. Source: own measurements.}
+  \label{tab:e2e-tape-m}
+  \begin{tabular}{@{}l c rr rr r r@{}}
+    \toprule
+    & & \multicolumn{2}{c}{Start (m)} & \multicolumn{2}{c}{End (m)} & & \\
+    \cmidrule(lr){3-4}\cmidrule(lr){5-6}
+    Flight & Asked & Tape & Believed & Tape & Believed & Rungs & Time \\
+    \midrule
+    18:50 & 1.5\,m & 4.00 & 3.49 & 1.45 & 1.60 & 7 & 33.2\,s \\
+    18:54 & 1.5\,m & 3.50 & 3.32 & 1.53 & 1.68 & 4 & 23.9\,s \\
+    18:56 & 1.5\,m & 3.40 & 3.41 & 1.44 & 1.55 & 6 & 33.2\,s \\
+    18:59 & 1.5\,m & 2.50 & 2.93 & 1.37 & 1.66 & 5 & 26.8\,s \\
+    19:05 & 2.0\,m & 3.45 & 3.30 & 2.05 & 2.16 & 5 & 23.0\,s \\
+    19:07 & 2.0\,m & 3.80 & 3.46 & 2.13 & 2.12 & 5 & 24.7\,s \\
+    19:12 & 2.0\,m & 3.66 & 3.39 & 2.14 & 2.19 & 5 & 20.3\,s \\
+    19:15 & 2.0\,m & 3.70 & 3.23 & 2.01 & 2.18 & 4 & 20.0\,s \\
+    19:18 & 2.0\,m & 3.70 & 3.56 & 1.06? & 2.16 & 5 & 20.5\,s \\
+    19:20 & 2.0\,m & 3.50 & 3.22 & 2.20 & 2.21 & 4 & 18.3\,s \\
+    \bottomrule
+  \end{tabular}
+\end{table}
+
+\begin{figure}[htbp]
+  \centering
+\begin{tikzpicture}[font=\footnotesize]
+  \draw[black!25] (1.75,1.75) rectangle (7.88,7.88);
+  \draw[black!10] (1.75,1.75) -- (1.75,7.88);
+  \draw[black!10] (1.75,1.75) -- (7.88,1.75);
+  \node[anchor=north, font=\scriptsize] at (1.75,1.75) {1.0};
+  \node[anchor=east, font=\scriptsize] at (1.75,1.75) {1.0};
+  \draw[black!10] (2.62,1.75) -- (2.62,7.88);
+  \draw[black!10] (1.75,2.62) -- (7.88,2.62);
+  \node[anchor=north, font=\scriptsize] at (2.62,1.75) {1.5};
+  \node[anchor=east, font=\scriptsize] at (1.75,2.62) {1.5};
+  \draw[black!10] (3.50,1.75) -- (3.50,7.88);
+  \draw[black!10] (1.75,3.50) -- (7.88,3.50);
+  \node[anchor=north, font=\scriptsize] at (3.50,1.75) {2.0};
+  \node[anchor=east, font=\scriptsize] at (1.75,3.50) {2.0};
+  \draw[black!10] (4.38,1.75) -- (4.38,7.88);
+  \draw[black!10] (1.75,4.38) -- (7.88,4.38);
+  \node[anchor=north, font=\scriptsize] at (4.38,1.75) {2.5};
+  \node[anchor=east, font=\scriptsize] at (1.75,4.38) {2.5};
+  \draw[black!10] (5.25,1.75) -- (5.25,7.88);
+  \draw[black!10] (1.75,5.25) -- (7.88,5.25);
+  \node[anchor=north, font=\scriptsize] at (5.25,1.75) {3.0};
+  \node[anchor=east, font=\scriptsize] at (1.75,5.25) {3.0};
+  \draw[black!10] (6.12,1.75) -- (6.12,7.88);
+  \draw[black!10] (1.75,6.12) -- (7.88,6.12);
+  \node[anchor=north, font=\scriptsize] at (6.12,1.75) {3.5};
+  \node[anchor=east, font=\scriptsize] at (1.75,6.12) {3.5};
+  \draw[black!10] (7.00,1.75) -- (7.00,7.88);
+  \draw[black!10] (1.75,7.00) -- (7.88,7.00);
+  \node[anchor=north, font=\scriptsize] at (7.00,1.75) {4.0};
+  \node[anchor=east, font=\scriptsize] at (1.75,7.00) {4.0};
+  \draw[black!10] (7.88,1.75) -- (7.88,7.88);
+  \draw[black!10] (1.75,7.88) -- (7.88,7.88);
+  \node[anchor=north, font=\scriptsize] at (7.88,1.75) {4.5};
+  \node[anchor=east, font=\scriptsize] at (1.75,7.88) {4.5};
+  \draw[black!50, dashed] (1.75,1.75) -- (7.88,7.88) node[pos=0.93, above left, font=\scriptsize, text=black!65] {believed = tape};
+  \draw[black!25] (7.00,6.11) -- (2.54,2.80);
+  \draw[black!25] (6.12,5.81) -- (2.68,2.94);
+  \draw[black!25] (5.95,5.97) -- (2.52,2.71);
+  \draw[black!25] (4.38,5.13) -- (2.40,2.90);
+  \draw[black!25] (6.04,5.77) -- (3.59,3.78);
+  \draw[black!25] (6.65,6.05) -- (3.73,3.71);
+  \draw[black!25] (6.41,5.93) -- (3.75,3.83);
+  \draw[black!25] (6.48,5.65) -- (3.52,3.82);
+  \draw[black!25] (6.48,6.23) -- (1.85,3.78);
+  \draw[black!25] (6.12,5.64) -- (3.85,3.87);
+  \fill[blue!60!black] (7.00,6.11) circle (1.6pt);
+  \fill[orange!85!black] (2.54,2.80) circle (1.6pt);
+  \fill[blue!60!black] (6.12,5.81) circle (1.6pt);
+  \fill[orange!85!black] (2.68,2.94) circle (1.6pt);
+  \fill[blue!60!black] (5.95,5.97) circle (1.6pt);
+  \fill[orange!85!black] (2.52,2.71) circle (1.6pt);
+  \fill[blue!60!black] (4.38,5.13) circle (1.6pt);
+  \fill[orange!85!black] (2.40,2.90) circle (1.6pt);
+  \fill[blue!60!black] (6.04,5.77) circle (1.6pt);
+  \fill[orange!85!black] (3.59,3.78) circle (1.6pt);
+  \fill[blue!60!black] (6.65,6.05) circle (1.6pt);
+  \fill[orange!85!black] (3.73,3.71) circle (1.6pt);
+  \fill[blue!60!black] (6.41,5.93) circle (1.6pt);
+  \fill[orange!85!black] (3.75,3.83) circle (1.6pt);
+  \fill[blue!60!black] (6.48,5.65) circle (1.6pt);
+  \fill[orange!85!black] (3.52,3.82) circle (1.6pt);
+  \fill[blue!60!black] (6.48,6.23) circle (1.6pt);
+  \draw[orange!85!black, line width=0.8pt, fill=white] (1.85,3.78) circle (1.8pt);
+  \fill[blue!60!black] (6.12,5.64) circle (1.6pt);
+  \fill[orange!85!black] (3.85,3.87) circle (1.6pt);
+  \node[anchor=south west, align=left, font=\scriptsize, text=black!75, inner sep=1pt] (dl) at (1.89,5.04) {19:18: tape end\\in doubt};
+  \draw[black!45] ([xshift=2pt]dl.south west) -- (1.85,3.89);
+  \node[anchor=north] at (4.81,1.33) {distance by tape (m)};
+  \node[rotate=90, anchor=south] at (1.00,4.81) {distance believed by the aircraft (m)};
+  \fill[blue!60!black] (5.34,2.71) circle (1.6pt) node[right, font=\scriptsize, text=black] {first look};
+  \fill[orange!85!black] (5.34,2.33) circle (1.6pt) node[right, font=\scriptsize, text=black] {last look};
+\end{tikzpicture}
+  \caption[Approach in series M: believed distance against the tape]%
+          {Distance to the person believed by the aircraft against the tape,
+           at the first and the last look of each approach of series M; grey
+           lines join the two looks of one approach.}
+  \label{fig:e2e-tape-m}
+\end{figure}
+
+
+\subsection{Sideways Slide During the Approach}
+\label{subsec:e2e-slide}
+
+\Cref{fig:e2e-slide} shows the sideways gap for the six approaches.
+ The person stood still the whole time. After taking
+into account how far the aircraft itself had moved, any sideways movement of
+the person in the picture should therefore be zero. The gap shows how far
+the person still seemed to move to the side.
+
+\begin{figure}[htbp]
+  \centering
+  \includegraphics[width=\textwidth]{figures/approach_lateral_gap.pdf}
+  \caption[Across-sight gap during the approaches]%
+          {Across-sight gap during the approaches of series K: the apparent
+           sideways movement of a person standing still, from each rung's
+           prediction. Source: own measurements.}
+  \label{fig:e2e-slide}
+\end{figure}
+
+\subsection{Keeping the Person on the Nose}
+\label{subsec:e2e-centring}
+
+\Cref{fig:e2e-centring} shows the person's bearing during every approach of
+series M, against the three approaches of series L that flew the same
+instruction without turning.
+
+\begin{figure}[htbp]
+  \centering
+  \begin{tikzpicture}[font=\footnotesize]
+  \draw[black!25] (0,-3.83) rectangle (12.25,1.28);
+  \draw[black!10] (0,-3.40) -- (12.25,-3.40);
+  \node[anchor=east, font=\scriptsize] at (0,-3.40) {$-40$};
+  \draw[black!10] (0,-2.55) -- (12.25,-2.55);
+  \node[anchor=east, font=\scriptsize] at (0,-2.55) {$-30$};
+  \draw[black!10] (0,-1.70) -- (12.25,-1.70);
+  \node[anchor=east, font=\scriptsize] at (0,-1.70) {$-20$};
+  \draw[black!10] (0,-0.85) -- (12.25,-0.85);
+  \node[anchor=east, font=\scriptsize] at (0,-0.85) {$-10$};
+  \draw[black!10] (0,0.00) -- (12.25,0.00);
+  \node[anchor=east, font=\scriptsize] at (0,0.00) {$0$};
+  \draw[black!10] (0,0.85) -- (12.25,0.85);
+  \node[anchor=east, font=\scriptsize] at (0,0.85) {$10$};
+  \draw[black!25] (0.00,-3.83) -- ++(0,0.08);
+  \node[anchor=north, font=\scriptsize] at (0.00,-3.83) {0};
+  \draw[black!25] (1.75,-3.83) -- ++(0,0.08);
+  \node[anchor=north, font=\scriptsize] at (1.75,-3.83) {5};
+  \draw[black!25] (3.50,-3.83) -- ++(0,0.08);
+  \node[anchor=north, font=\scriptsize] at (3.50,-3.83) {10};
+  \draw[black!25] (5.25,-3.83) -- ++(0,0.08);
+  \node[anchor=north, font=\scriptsize] at (5.25,-3.83) {15};
+  \draw[black!25] (7.00,-3.83) -- ++(0,0.08);
+  \node[anchor=north, font=\scriptsize] at (7.00,-3.83) {20};
+  \draw[black!25] (8.75,-3.83) -- ++(0,0.08);
+  \node[anchor=north, font=\scriptsize] at (8.75,-3.83) {25};
+  \draw[black!25] (10.50,-3.83) -- ++(0,0.08);
+  \node[anchor=north, font=\scriptsize] at (10.50,-3.83) {30};
+  \draw[black!25] (12.25,-3.83) -- ++(0,0.08);
+  \node[anchor=north, font=\scriptsize] at (12.25,-3.83) {35};
+  \draw[black!60, dashed] (0,-2.55) -- (12.25,-2.55) node[pos=1, above left, font=\scriptsize, text=black!75] {cone limit $-30$\dg};
+  \draw[blue!60!black, line width=0.5pt, opacity=0.85] (0.00,-0.01) -- (0.18,-0.26) -- (0.37,-0.59) -- (0.55,-0.37) -- (0.74,-0.70) -- (0.92,-0.26) -- (1.10,-0.32) -- (1.29,-0.22) -- (1.47,-0.16) -- (1.65,-0.08) -- (1.83,-0.27) -- (2.02,-0.11) -- (2.20,-0.21) -- (2.38,-0.31) -- (2.57,-0.42) -- (2.75,-0.25) -- (2.93,-0.46) -- (3.11,-0.30) -- (3.30,-0.30) -- (3.48,-0.40) -- (3.66,-0.45) -- (3.84,-0.57) -- (4.03,-0.44) -- (4.21,-0.61) -- (4.39,-0.29) -- (4.57,-0.48) -- (4.76,-0.10) -- (4.94,-0.09) -- (5.12,-0.15) -- (5.30,-0.21) -- (5.49,-0.26) -- (5.67,-0.30) -- (5.85,-0.26) -- (6.04,-0.30) -- (6.22,-0.06) -- (6.40,-0.26) -- (6.59,-0.22) -- (6.77,-0.42) -- (6.95,-0.56) -- (7.13,-0.43) -- (7.31,-0.54) -- (7.50,-0.35) -- (7.68,-0.67) -- (7.86,-0.23) -- (8.05,-0.66) -- (8.23,0.07) -- (8.41,-0.03) -- (8.59,-0.22) -- (8.78,-0.11) -- (8.96,-0.19) -- (9.14,-0.27) -- (9.32,-0.29) -- (9.51,-0.43) -- (9.69,-0.39) -- (9.87,-0.46) -- (10.05,-0.28) -- (10.23,-0.35) -- (10.42,-0.16) -- (10.60,-0.10) -- (10.78,-0.24) -- (10.96,-0.03) -- (11.14,-0.19) -- (11.33,-0.03) -- (11.51,-0.02);
+  \draw[blue!60!black, line width=0.5pt, opacity=0.85] (0.00,-0.14) -- (0.18,-0.23) -- (0.37,-0.26) -- (0.55,-0.27) -- (0.73,-0.41) -- (0.91,-0.32) -- (1.09,-0.42) -- (1.27,-0.24) -- (1.46,-0.44) -- (1.64,-0.18) -- (1.82,-0.56) -- (2.01,-0.72) -- (2.19,-0.33) -- (2.37,-0.22) -- (2.55,-0.34) -- (2.73,-0.14) -- (2.92,-0.17) -- (3.10,-0.10) -- (3.28,-0.26) -- (3.46,-0.21) -- (3.65,-0.54) -- (3.83,-0.37) -- (4.01,-0.49) -- (4.20,-0.67) -- (4.38,-0.18) -- (4.56,-0.32) -- (4.74,-0.21) -- (4.92,-0.32) -- (5.11,-0.21) -- (5.29,-0.16) -- (5.47,-0.22) -- (5.65,-0.24) -- (5.84,-0.27) -- (6.02,-0.53) -- (6.20,-0.25) -- (6.38,-0.29) -- (6.56,-0.21) -- (6.75,-0.10) -- (6.93,-0.12) -- (7.11,-0.24) -- (7.30,-0.23) -- (7.48,-0.38) -- (7.66,-0.34) -- (7.84,-0.55) -- (8.02,-0.13) -- (8.21,-0.05);
+  \draw[blue!60!black, line width=0.5pt, opacity=0.85] (0.00,0.15) -- (0.18,-0.19) -- (0.37,-0.05) -- (0.55,-0.08) -- (0.73,-0.20) -- (0.91,-0.12) -- (1.10,-0.26) -- (1.28,-0.39) -- (1.46,-0.42) -- (1.64,-0.61) -- (1.83,-0.31) -- (2.01,-0.85) -- (2.19,-0.29) -- (2.38,-0.84) -- (2.56,-0.85) -- (2.74,-0.03) -- (2.92,-0.26) -- (3.11,-0.44) -- (3.29,-0.44) -- (3.47,-0.44) -- (3.65,-0.35) -- (3.84,-0.27) -- (4.02,-0.22) -- (4.20,-0.30) -- (4.39,-0.35) -- (4.57,-0.48) -- (4.75,-0.16) -- (4.93,-0.53) -- (5.12,-0.03) -- (5.30,-0.09) -- (5.48,-0.22) -- (5.67,-0.17) -- (5.85,-0.28) -- (6.03,-0.28) -- (6.21,-0.42) -- (6.39,-0.52) -- (6.58,-0.28) -- (6.76,-0.51) -- (6.94,-0.11) -- (7.12,-0.24) -- (7.31,-0.24) -- (7.49,-0.28) -- (7.67,-0.40) -- (7.85,-0.18) -- (8.04,-0.44) -- (8.22,-0.17) -- (8.40,-0.19) -- (8.59,-0.21) -- (8.77,-0.23) -- (8.95,-0.18) -- (9.14,-0.22) -- (9.32,-0.14) -- (9.50,-0.13) -- (9.68,-0.09) -- (9.87,-0.10) -- (10.05,-0.12) -- (10.23,-0.08) -- (10.42,0.17) -- (10.60,0.19) -- (10.78,-0.10) -- (10.97,0.38) -- (11.15,0.53) -- (11.33,0.25) -- (11.51,0.05);
+  \draw[blue!60!black, line width=0.5pt, opacity=0.85] (0.00,-0.22) -- (0.18,-0.34) -- (0.37,-0.44) -- (0.55,-0.28) -- (0.73,-0.41) -- (0.91,-0.11) -- (1.10,-0.27) -- (1.28,-0.42) -- (1.46,-0.55) -- (1.65,-0.68) -- (1.83,-0.10) -- (2.01,-0.19) -- (2.20,-0.35) -- (2.38,-0.31) -- (2.56,-0.40) -- (2.74,-0.27) -- (2.92,-0.34) -- (3.10,-0.07) -- (3.29,-0.14) -- (3.47,-0.28) -- (3.65,-0.21) -- (3.84,-0.34) -- (4.02,-0.20) -- (4.20,-0.40) -- (4.38,-0.04) -- (4.57,-0.14) -- (4.75,-0.18) -- (4.93,-0.23) -- (5.12,-0.36) -- (5.30,-0.59) -- (5.48,-0.16) -- (5.66,-0.27) -- (5.84,-0.56) -- (6.03,-0.23) -- (6.21,-0.28) -- (6.39,-0.16) -- (6.58,-0.20) -- (6.76,-0.19) -- (6.94,-0.26) -- (7.13,-0.39) -- (7.31,-0.26) -- (7.49,-0.49) -- (7.67,-0.30) -- (7.85,0.02) -- (8.04,0.15) -- (8.22,-0.04) -- (8.40,-0.14) -- (8.59,-0.02) -- (8.77,0.07) -- (8.99,0.07) -- (9.17,0.26) -- (9.36,0.14);
+  \draw[blue!60!black, line width=0.5pt, opacity=0.85] (0.00,-0.32) -- (0.18,-0.48) -- (0.37,-0.38) -- (0.55,-0.11) -- (0.73,-0.14) -- (0.91,-0.15) -- (1.09,-0.12) -- (1.28,-0.26) -- (1.46,-0.19) -- (1.64,-0.18) -- (1.82,-0.40) -- (2.01,-0.23) -- (2.19,-0.27) -- (2.37,-0.44) -- (2.56,-0.52) -- (2.74,-0.54) -- (2.92,-0.61) -- (3.10,-0.64) -- (3.29,-0.55) -- (3.47,-0.37) -- (3.65,-0.51) -- (3.83,-0.05) -- (4.02,-0.14) -- (4.20,-0.24) -- (4.38,-0.29) -- (4.57,-0.29) -- (4.75,-0.24) -- (4.93,-0.27) -- (5.11,-0.05) -- (5.29,-0.23) -- (5.48,-0.40) -- (5.66,-0.25) -- (5.84,-0.48) -- (6.02,-0.18) -- (6.21,-0.56) -- (6.39,-0.10) -- (6.57,-0.63) -- (6.75,0.08) -- (6.94,0.05) -- (7.12,-0.01) -- (7.30,-0.04) -- (7.48,-0.13) -- (7.66,-0.20) -- (7.84,-0.19) -- (8.07,-0.35);
+  \draw[blue!60!black, line width=0.5pt, opacity=0.85] (0.00,-0.09) -- (0.18,-0.21) -- (0.37,-0.01) -- (0.55,-0.09) -- (0.73,-0.21) -- (0.92,-0.13) -- (1.10,-0.30) -- (1.28,-0.49) -- (1.46,-0.54) -- (1.65,-0.67) -- (1.83,-0.75) -- (2.01,-0.48) -- (2.19,-0.58) -- (2.38,-0.67) -- (2.56,-0.72) -- (2.74,-0.83) -- (2.92,-0.73) -- (3.11,-0.62) -- (3.29,-0.55) -- (3.47,-0.56) -- (3.66,-0.43) -- (3.84,-0.65) -- (4.02,-0.27) -- (4.20,-0.29) -- (4.38,-0.33) -- (4.57,-0.32) -- (4.75,-0.30) -- (4.93,-0.37) -- (5.11,-0.24) -- (5.30,-0.18) -- (5.48,-0.23) -- (5.66,-0.21) -- (5.85,-0.30) -- (6.03,-0.34) -- (6.21,-0.19) -- (6.40,-0.13) -- (6.58,-0.19) -- (6.76,-0.08) -- (6.94,-0.18) -- (7.13,-0.18) -- (7.31,-0.34) -- (7.49,-0.08) -- (7.67,-0.13) -- (7.86,-0.21) -- (8.04,-0.24) -- (8.22,-0.35) -- (8.41,-0.25) -- (8.59,-0.41);
+  \draw[blue!60!black, line width=0.5pt, opacity=0.85] (0.00,-0.24) -- (0.18,-0.32) -- (0.36,-0.35) -- (0.54,-0.12) -- (0.73,-0.15) -- (0.91,-0.21) -- (1.09,-0.17) -- (1.28,-0.21) -- (1.46,-0.11) -- (1.64,-0.17) -- (1.83,-0.22) -- (2.01,-0.15) -- (2.19,-0.21) -- (2.37,-0.12) -- (2.56,-0.23) -- (2.74,-0.12) -- (2.92,-0.20) -- (3.11,-0.40) -- (3.29,-0.19) -- (3.47,-0.41) -- (3.65,-0.17) -- (3.84,-0.20) -- (4.02,-0.21) -- (4.20,-0.39) -- (4.38,-0.27) -- (4.57,-0.44) -- (4.75,-0.53) -- (4.93,-0.17) -- (5.12,-0.15) -- (5.30,-0.20) -- (5.48,-0.13) -- (5.66,-0.24) -- (5.85,-0.24) -- (6.03,-0.23) -- (6.21,-0.28) -- (6.39,-0.23) -- (6.58,-0.19) -- (6.76,-0.17) -- (6.94,-0.09);
+  \draw[blue!60!black, line width=0.5pt, opacity=0.85] (0.00,-0.49) -- (0.18,-0.64) -- (0.36,-0.72) -- (0.55,-0.36) -- (0.73,-0.35) -- (0.91,-0.32) -- (1.10,-0.45) -- (1.28,-0.33) -- (1.46,-0.49) -- (1.64,-0.51) -- (1.83,-0.31) -- (2.01,-0.47) -- (2.19,-0.56) -- (2.37,-0.16) -- (2.56,-0.27) -- (2.74,-0.35) -- (2.92,-0.28) -- (3.10,-0.31) -- (3.28,-0.23) -- (3.47,-0.31) -- (3.65,-0.11) -- (3.83,-0.25) -- (4.01,-0.13) -- (4.19,-0.21) -- (4.38,-0.22) -- (4.56,-0.15) -- (4.74,-0.15) -- (4.92,-0.22) -- (5.10,-0.17) -- (5.28,-0.21) -- (5.50,-0.23) -- (5.69,-0.26) -- (5.87,-0.22) -- (6.05,-0.13) -- (6.23,-0.34) -- (6.41,-0.10) -- (6.59,-0.24) -- (6.78,-0.21) -- (6.96,-0.32);
+  \draw[blue!60!black, line width=0.5pt, opacity=0.85] (0.00,0.17) -- (0.18,0.13) -- (0.36,0.35) -- (0.54,-0.02) -- (0.73,-0.07) -- (0.91,-0.12) -- (1.09,-0.10) -- (1.27,-0.22) -- (1.46,0.01) -- (1.68,0.02) -- (1.86,-0.06) -- (2.04,-0.13) -- (2.23,-0.02) -- (2.41,-0.05) -- (2.59,-0.15) -- (2.77,-0.12) -- (2.96,-0.21) -- (3.14,-0.27) -- (3.32,-0.28) -- (3.50,-0.21) -- (3.68,-0.14) -- (3.86,-0.16) -- (4.05,-0.12) -- (4.23,-0.15) -- (4.41,-0.27) -- (4.59,-0.19) -- (4.77,-0.07) -- (4.96,-0.07) -- (5.14,-0.11) -- (5.32,-0.11) -- (5.51,0.05) -- (5.69,-0.04) -- (5.87,-0.21) -- (6.06,-0.31) -- (6.24,-0.34) -- (6.42,-0.25) -- (6.60,-0.18) -- (6.78,-0.02) -- (6.97,0.04) -- (7.15,-0.03);
+  \draw[blue!60!black, line width=0.5pt, opacity=0.85] (0.00,-0.30) -- (0.18,-0.30) -- (0.36,-0.32) -- (0.55,-0.09) -- (0.73,-0.11) -- (0.91,-0.04) -- (1.10,-0.05) -- (1.28,-0.16) -- (1.46,-0.20) -- (1.64,-0.23) -- (1.82,-0.35) -- (2.01,-0.17) -- (2.19,-0.26) -- (2.37,-0.14) -- (2.56,-0.10) -- (2.74,-0.18) -- (2.92,-0.10) -- (3.11,-0.15) -- (3.29,-0.16) -- (3.47,-0.05) -- (3.65,-0.13) -- (3.83,-0.27) -- (4.01,-0.18) -- (4.19,-0.33) -- (4.38,-0.15) -- (4.56,-0.29) -- (4.74,-0.51) -- (4.93,-0.25) -- (5.11,-0.57) -- (5.29,-0.10) -- (5.47,-0.56) -- (5.65,0.06) -- (5.83,0.08) -- (6.02,0.13) -- (6.20,0.14) -- (6.38,0.11);
+  \draw[orange!85!black, line width=1.1pt, densely dotted] (0.00,0.27) -- (0.18,0.18) -- (0.37,0.13) -- (0.55,0.29) -- (0.73,0.12) -- (0.92,0.09) -- (1.10,0.13) -- (1.28,-0.26) -- (1.47,-0.03) -- (1.65,-0.02) -- (1.83,0.09) -- (2.02,0.30) -- (2.20,0.28) -- (2.38,0.24) -- (2.56,0.31) -- (2.75,0.54) -- (2.93,0.65) -- (3.11,0.69) -- (3.29,0.48) -- (3.48,0.27) -- (3.66,0.16) -- (3.84,0.22) -- (4.02,0.28) -- (4.21,0.35) -- (4.39,0.33) -- (4.57,0.37) -- (4.75,0.33) -- (4.94,0.24) -- (5.12,0.22) -- (5.30,0.06) -- (5.49,0.07) -- (5.67,0.13) -- (5.85,0.19) -- (6.03,0.34) -- (6.22,0.48) -- (6.40,0.53) -- (6.58,0.65) -- (6.80,0.52) -- (6.99,0.43) -- (7.17,0.40) -- (7.35,0.18) -- (7.53,0.05) -- (7.72,-0.02) -- (7.90,-0.06) -- (8.08,-0.14) -- (8.27,-0.22) -- (8.45,-0.24) -- (8.63,-0.30) -- (8.81,-0.44) -- (9.00,-0.62) -- (9.18,-0.68) -- (9.36,-0.67) -- (9.54,-0.64) -- (9.73,-0.55) -- (9.91,-0.61) -- (10.10,-0.66) -- (10.28,-0.95) -- (10.46,-1.02) -- (10.64,-1.02);
+  \node[anchor=west, font=\scriptsize, text=black!75] at (10.64,-1.02) {17:59};
+  \draw[orange!85!black, line width=1.1pt] (0.00,-0.44) -- (0.18,-0.52) -- (0.36,-0.60) -- (0.55,-0.53) -- (0.73,-0.64) -- (0.91,-0.90) -- (1.09,-1.13) -- (1.28,-1.28) -- (1.46,-1.41) -- (1.64,-1.52) -- (1.82,-1.68) -- (2.01,-1.83) -- (2.19,-1.93) -- (2.37,-2.03) -- (2.55,-2.13) -- (2.74,-2.24) -- (2.92,-2.36) -- (3.10,-2.54) -- (3.29,-2.52) -- (3.47,-2.42) -- (3.65,-2.61) -- (3.83,-2.68) -- (4.02,-2.90) -- (4.20,-3.20);
+  \node[anchor=west, font=\scriptsize, text=black!75] at (4.20,-3.20) {18:14};
+  \draw[orange!85!black, line width=1.1pt] (0.00,-0.40) -- (0.18,-0.39) -- (0.37,-0.40) -- (0.55,-0.39) -- (0.73,-0.39) -- (0.92,-0.50) -- (1.10,-0.56) -- (1.28,-0.72) -- (1.47,-0.87) -- (1.65,-1.01) -- (1.83,-1.08) -- (2.01,-1.12) -- (2.20,-1.21) -- (2.38,-1.27) -- (2.56,-1.51) -- (2.75,-1.66) -- (2.93,-1.76) -- (3.11,-1.82) -- (3.30,-1.80) -- (3.48,-1.84) -- (3.66,-1.96) -- (3.84,-2.06) -- (4.02,-2.25) -- (4.21,-2.36) -- (4.39,-2.47);
+  \node[anchor=south west, font=\scriptsize, text=black!75] at (4.39,-2.47) {18:16};
+  \node[rotate=90, anchor=south] at (-0.75,-1.28) {bearing of the person (\dg)};
+  \node[anchor=north] at (6.12,-4.25) {time since the start of the approach (s)};
+  \draw[blue!60!black, line width=0.5pt] (0,1.90) -- ++(0.6,0) node[right, font=\scriptsize, text=black] (la) {series M, 0.40.0 with centring: ten approaches};
+  \draw[orange!85!black, line width=1.1pt] (0,1.50) -- ++(0.6,0) node[right, font=\scriptsize, text=black] (lb) {series L, 0.39.1 without: stopped at the cone};
+  \draw[orange!85!black, line width=1.1pt, densely dotted] ([xshift=0.45cm]lb.east) -- ++(0.6,0) node[right, font=\scriptsize, text=black] {arrived};
+\end{tikzpicture}
+  \caption[Bearing of the person during the approaches]%
+          {Bearing of the person during the approach, every 0.5\,s: the ten
+           approaches of series M with centring (version 0.40.0), and the
+           three of series L without it (0.39.1). Negative: the person is to
+           the left of the nose.}
+  \label{fig:e2e-centring}
+\end{figure}
+
+Without centring, the bearing ran away at up to 4.6\dg/s and two approaches
+of series L ended at the cone within three rungs. With centring it stayed
+within 10.2\dg{} of the nose in every approach of series M; per approach its
+median was 1.6 to 3.5\dg{} and its 95th percentile 3.7 to 8.8\dg. To hold it
+there, each approach made 15 to 41 corrections. If
+the drift is a slide, the aircraft did not fly straight at the person: it
+kept turning toward them while it slid, and closed the distance along a
+curve that took it part of the way around them.
+
+The same correction finished \skill{face\_target}. In 15 of 15 flights it
+ended within 4.9\dg{} of the nose, 14 of them within 3.1\dg, with at most one
+turn. 
+
+\subsection{Second Airframe: the 3.5-inch Aircraft}
+\label{subsec:e2e-35inch}
+
+Series N tested whether the interface also works on the second airframe.
+The 3.5-inch aircraft flew with the same software as series M (version
+0.40.0), the same planner, \texttt{gpt-oss:20b}, and the detector looking
+for \emph{person} and \emph{chair}. Its camera had been calibrated again
+for this series (\Cref{tab:results-calibration}), including the measured
+mounting tilt of 16.05\dg. All three flights used the same instruction:
+``look for a person and get closer to them, but not nearer than two
+metres''. Each time, the model planned a search, a turn toward the person
+and an approach to 2.0\,m.
+
+All three flights were completed: every step succeeded, the aircraft landed
+normally, and no limit of the arbiter was reached
+(\Cref{fig:e2e-35inch}).
+
+\begin{figure}[htbp]
+  \centering
+  \begin{subfigure}[b]{0.52\textwidth}
+    \centering
+    \begin{tikzpicture}[font=\footnotesize, x=13.5cm, y=0.9cm]
+      % grid and axis (1.9 to 2.25 m)
+      \foreach \v in {1.95,2.05,2.15,2.25}
+        \draw[black!10] (\v-1.9,0.4) -- (\v-1.9,3.6);
+      \draw[->] (0,0.4) -- (0.37,0.4) node[right] {m};
+      \foreach \v in {1.90,2.00,2.10,2.20}
+        \draw (\v-1.9,0.4) -- (\v-1.9,0.28) node[below] {\v};
+      % requested distance
+      \draw[thick, dashed, black!60] (0.1,0.4) -- (0.1,3.75)
+        node[above] {requested};
+      % one row per flight: camera (circle), tape (diamond)
+      \newcommand{\nrow}[4]{%
+        \draw[black!35] (#3-1.9,#1) -- (#4-1.9,#1);
+        \fill[blue!55] (#3-1.9,#1) circle (2.6pt);
+        \filldraw[draw=orange!85!black, fill=orange!80]
+          ($(#4-1.9,#1)+(0,3.4pt)$) -- ++(3.4pt,-3.4pt) -- ++(-3.4pt,-3.4pt)
+          -- ++(-3.4pt,3.4pt) -- cycle;
+        \node[anchor=east, align=right] at (-0.01,#1) {#2};}
+      \nrow{3}{18:20\\[-1pt]\scriptsize from 3.07\,m}{2.08}{2.11}
+      \nrow{2}{18:35\\[-1pt]\scriptsize from 3.68\,m}{1.99}{2.01}
+      \nrow{1.0}{18:42\\[-1pt]\scriptsize from 3.34\,m}{2.18}{2.02}
+      % legend
+      \fill[blue!55] (0.02,-0.55) circle (2.6pt);
+      \node[anchor=west] at (0.03,-0.55) {camera};
+      \filldraw[draw=orange!85!black, fill=orange!80]
+        ($(0.17,-0.55)+(0,3.4pt)$) -- ++(3.4pt,-3.4pt) -- ++(-3.4pt,-3.4pt)
+        -- ++(-3.4pt,3.4pt) -- cycle;
+      \node[anchor=west] at (0.18,-0.55) {tape};
+    \end{tikzpicture}
+    \caption{Distance to the person at the end of the approach, from the
+      camera and by tape after landing.}
+    \label{fig:e2e-35inch-stop}
+  \end{subfigure}\hfill
+  \begin{subfigure}[b]{0.44\textwidth}
+    \centering
+    \begin{tikzpicture}[font=\footnotesize, x=2.7cm, y=1.15cm]
+      % grid and axis (0 to 1.6 m)
+      \foreach \v in {0.4,0.8,1.2,1.6}
+        \draw[black!10] (\v,0.4) -- (\v,3.6);
+      \draw[->] (0,0.4) -- (1.7,0.4) node[right] {m};
+      \foreach \v in {0,0.4,0.8,1.2,1.6}
+        \draw (\v,0.4) -- (\v,0.28) node[below] {\v};
+      % one row per flight: EKF bar above, seen bar below
+      \newcommand{\trow}[2]{%
+        \fill[blue!55] (0,#1+0.03) rectangle (#2,#1+0.25);
+        \node[anchor=west] at (#2+0.02,#1+0.14) {#2};}
+      \trow{3}{0.82}
+      \trow{2}{1.47}
+      \trow{1.0}{1.23}
+      \node[anchor=west, black!60] at (0.02,2.86) {\scriptsize not measured};
+      \fill[orange!80] (0,1.75) rectangle (1.3,1.97);
+      \node[anchor=west] at (1.32,1.86) {$\approx$1.3};
+      \fill[orange!80] (0,0.75) rectangle (1.1,0.97);
+      \node[anchor=west] at (1.12,0.86) {$\approx$1.1};
+      \node[anchor=east] at (-0.03,3) {18:20};
+      \node[anchor=east] at (-0.03,2) {18:35};
+      \node[anchor=east] at (-0.03,1.0) {18:42};
+      % legend
+      \fill[blue!55] (0.02,-0.65) rectangle (0.12,-0.45);
+      \node[anchor=west] at (0.13,-0.55) {\acs{EKF}};
+      \fill[orange!80] (0.6,-0.65) rectangle (0.7,-0.45);
+      \node[anchor=west] at (0.71,-0.55) {seen};
+    \end{tikzpicture}
+    \caption{Distance flown during the approach, as the \acs{EKF} estimated
+      it and as the operator saw it.}
+    \label{fig:e2e-35inch-travel}
+  \end{subfigure}
+  \caption[Approach flights of the 3.5-inch aircraft]%
+          {Approach to 2.0\,m with the 3.5-inch aircraft, series N, three
+           flights. ``From'': distance measured by the camera when the
+           approach started.}
+  \label{fig:e2e-35inch}
+\end{figure}
+
+\paragraph{Stopping distance and range.} By tape, the aircraft stopped 2.01
+to 2.11\,m from the person, against a request of 2.0\,m. The camera's last
+distance differed from the tape by $-0.03$, $-0.02$ and $+0.16$\,m. The tape
+was measured after landing, so the landing itself may have moved the
+aircraft slightly. Every distance came from the head-height method
+(\Cref{eq:head-range}), never from the size prior, since the approach
+accepts only this kind. The person kept the same track throughout each
+approach. With a measured tilt and a rigid mount, the head-height method was
+therefore as accurate on the second airframe as on the first; without them,
+it had read only 0.61 to 0.76 of the tape (\Cref{subsec:res-range}).
+
+\paragraph{Height and travel.} At takeoff, the rangefinder and the
+estimator agreed on the height to within 0.06 to 0.07\,m (0.68 to 0.69\,m
+against 0.61 to 0.63\,m), and the aircraft held 0.6 to 0.85\,m in flight.
+The large difference between the two that caused the climbs of the
+development flights (\Cref{subsec:res-altitude}) did not occur. The
+estimator's distance flown was 0.1 to 0.2\,m more than the operator saw,
+which points to a small over-read of the optical flow scale.
+
+\paragraph{Heading.} During each approach, the aircraft turned by 20 to
+30\dg, while the person stayed within $\pm4.5$\dg{} of the nose. The cause
+was not established. One possible explanation is that the aircraft flew a
+curved path because it kept turning toward the person, as in series M
+(\Cref{subsec:e2e-centring}).
+
+\paragraph{Detector.} The detector processed 18.4 to 19.3 pictures per
+second, with an inference time of 42 to 63\,ms, no errors and no dropped
+pictures. The picture size matched the calibration.
+
+\paragraph{Before series N.} The 3.5-inch aircraft had failed in its
+earlier attempts: on 20 November it did not climb, and on 21 November it
+drifted and crash-landed. It flew series N cleanly after two changes: the
+camera tilt was measured, and three autopilot parameters were changed
+(\texttt{EK3\_RNG\_M\_NSE} set to 0.2, \texttt{RC6\_OPTION} set to 0, and
+obstacle avoidance and proximity sensing switched off).
+
+
+\section{Discussion}
+\label{sec:discussion}
+
+\paragraph{RQ1, integration.} The design worked as planned in both series.
+The same skill and arbiter code flew both with and without the language
+model, from a simple hover up to a three-step plan of search, face and
+approach. The second series used a different model, chosen only by its name;
+nothing else had to change. Because the model plans before takeoff and is
+not part of the flight itself, its planning time, up to 49\,s with
+\texttt{qwen3:8b}, only meant waiting on the ground. And no wrong answer from
+the model could change a flight that was already under way.
+
+\paragraph{RQ2, the local models.} Both open models, running on the
+operator's own computer, produced correct plans most of the time.
+\begin{itemize}
+  \item \texttt{qwen3:8b} (8 billion parameters) planned 20 of 23 flights of
+    series K correctly, and all 18 graded earlier flights started from
+    words.
+  \item \texttt{gpt-oss:20b} (21 billion parameters, of which 3.6 billion
+    are active at a time) planned 21 of 24 flights of series M correctly,
+    and 44 of the 45 benchmark instructions.
+\end{itemize}
+Each model made one mistake, and always the same one, never a random one.
+\texttt{qwen3:8b} left out a step in the German instruction, three times out
+of three. \texttt{gpt-oss:20b} refused the question ``is there anyone in the
+room?'', three times out of three in flight and five out of five in the
+benchmark. Because these mistakes repeat, they can be fixed by improving the promt so that 
+the language model can understand these types of instruction better. \texttt{gpt-oss:20b} was also faster, with a
+median of 6.1\,s per plan in flight against 32.7\,s, and never needed a
+repair. Which model is better depends on the instructions it will receive.
+
+\paragraph{RQ3, safety.} In series K, the validator rejected six first
+replies, but let three wrong plans through. The reason was a rule that was
+written in the prompt but not checked by the validator. This confirms the
+design principle of \Cref{sec:principles}: a rule that only the prompt
+states is a request, not a guarantee.
+
+The arbiter's check on the aircraft's real height caught every real climb
+during the development flights. In series M, it trimmed the commanded height
+98 times in the one flight that rose above the limit, without having to
+abort. Series L showed two more mistakes . Lowering the floor made the limit
+on rungs too small, and raising the rung limit then exposed a bug that
+reported a used-up travel budget as an arrival. The lesson: whenever one
+limit changes, all limits must be checked against each other, not only
+against the aircraft.
+
+\paragraph{RQ4, what limits the system.} The weakest part was neither the
+language model nor the detector. It was the aircraft's estimate of its own
+movement. Under vibration, the accelerometer and the optical flow sensor
+report movement that is not happening: the accelerometer by up to
+0.43\,m/s\textsuperscript{2}, the optical flow by up to 0.33\,rad/s. Neither
+the sensors' own quality figures nor the estimate showed any sign of this.
+It caused the climbs during the development flights and the drift that ended
+four approaches at the edge of the cone. The drift was not removed, but it
+was made harmless: since version 0.40, the approach uses the camera to keep
+the person in front of the nose, and in series M all ten approaches
+arrived.
+
+The second limit is measuring distance with a single camera. It only worked
+with a measured mounting tilt and a rigid mount, and it still reads about 8
+to 10\,\% too far near the target. The third limit is the link between
+language and skills: every rule must be checked in the validator, not only
+written in the prompt.
+
+\paragraph{Requirements.} \Cref{tab:requirements-met} states for each
+requirement whether it is met and on what evidence.
+
+\begin{table}[htbp]
+  \centering
+  \small
+  \caption[Fulfillment of the requirements]%
+          {Fulfillment of the requirements of \Cref{sec:requirements}.}
+  \label{tab:requirements-met}
+  \begin{tabularx}{\textwidth}{@{}l l >{\raggedright\arraybackslash}X@{}}
+    \toprule
+    Requirement & Status & Evidence \\
+    \midrule
+    FR1 text instruction      & met     & 47 evaluation flights from words in two series, eleven of them German \\
+    FR2 plan of skill calls   & met     & 20 of 23 and 21 of 24 plans right; the three wrong plans of series K are rejected by the validator. \\
+    FR3 refusal               & met     & both models refused all 75 runs of infeasible instructions in the benchmark; the second also refused one feasible question \\
+    FR4 confirmation          & met     & logged in all 47 evaluation flights \\
+    FR5 search and face       & met     & searches 20 of 20 (K) and 18 of 18 (M); face 10 of 11 (K) and 15 of 15 (M) \\
+    FR6 always lands          & met     & every flight of all series, including every abort \\
+    FR7 approach with a floor & met     & 3 of 9 approaches completed in series K and 10 of 10 in series M; the nine with a consistent tape ended $-0.13$ to $+0.20$\,m from the request, none nearer than 1.37\,m \\
+    NFR1 local inference      & met     & both models served on the ground station \\
+    NFR2 model not in a loop  & met     & by construction; planning 5.5--49.2\,s (K) and 3.0--13.2\,s (M) on the ground \\
+    NFR3 validation           & met     & the ordering rule missing in 0.37 was added in 0.38 and was in force in series M \\
+    NFR4 safety layer         & met     & series A, twelve height aborts; one abort in series K was a defect of the check; 98 height clamps without an abort in series M \\
+    NFR5 pilot takeover       & met     & was tested with link loss and aircraft landed but Ardupilot default failsafe. \\
+    NFR6 replay               & met     & decisions of series K and L reproduced; a change of motion, such as the centring, can be tested only in simulation and in flight \\
+    \bottomrule
+  \end{tabularx}
+\end{table}
+
+\begin{figure}[htbp]
+  \centering
+  \begin{tikzpicture}
+    \node[anchor=south west, font=\bfseries] at (0,0.15) {Functional requirements};
+    \draw[rounded corners=3pt, green!50!black, fill=green!6] (0,-0.85) rectangle (6.3,0.0);
+    \fill[green!50!black] (0.4,-0.425) circle (0.22);
+    \node[white, font=\small] at (0.4,-0.425) {$\checkmark$};
+    \node[anchor=west, font=\small] at (0.75,-0.25) {\textbf{FR1} text instruction};
+    \node[anchor=west, font=\footnotesize, black!70] at (0.75,-0.62) {47 flights, 11 in German};
+    \draw[rounded corners=3pt, green!50!black, fill=green!6] (0,-1.85) rectangle (6.3,-1.0);
+    \fill[green!50!black] (0.4,-1.425) circle (0.22);
+    \node[white, font=\small] at (0.4,-1.425) {$\checkmark$};
+    \node[anchor=west, font=\small] at (0.75,-1.25) {\textbf{FR2} plan of skill calls};
+    \node[anchor=west, font=\footnotesize, black!70] at (0.75,-1.62) {41 of 47 plans right};
+    \draw[rounded corners=3pt, green!50!black, fill=green!6] (0,-2.85) rectangle (6.3,-2.0);
+    \fill[green!50!black] (0.4,-2.425) circle (0.22);
+    \node[white, font=\small] at (0.4,-2.425) {$\checkmark$};
+    \node[anchor=west, font=\small] at (0.75,-2.25) {\textbf{FR3} refusal};
+    \node[anchor=west, font=\footnotesize, black!70] at (0.75,-2.62) {75 of 75 infeasible runs refused};
+    \draw[rounded corners=3pt, green!50!black, fill=green!6] (0,-3.85) rectangle (6.3,-3.0);
+    \fill[green!50!black] (0.4,-3.425) circle (0.22);
+    \node[white, font=\small] at (0.4,-3.425) {$\checkmark$};
+    \node[anchor=west, font=\small] at (0.75,-3.25) {\textbf{FR4} confirmation};
+    \node[anchor=west, font=\footnotesize, black!70] at (0.75,-3.62) {logged in 47 of 47 flights};
+    \draw[rounded corners=3pt, green!50!black, fill=green!6] (0,-4.85) rectangle (6.3,-4.0);
+    \fill[green!50!black] (0.4,-4.425) circle (0.22);
+    \node[white, font=\small] at (0.4,-4.425) {$\checkmark$};
+    \node[anchor=west, font=\small] at (0.75,-4.25) {\textbf{FR5} search and face};
+    \node[anchor=west, font=\footnotesize, black!70] at (0.75,-4.62) {search 38 of 38, face 25 of 26};
+    \draw[rounded corners=3pt, green!50!black, fill=green!6] (0,-5.85) rectangle (6.3,-5.0);
+    \fill[green!50!black] (0.4,-5.425) circle (0.22);
+    \node[white, font=\small] at (0.4,-5.425) {$\checkmark$};
+    \node[anchor=west, font=\small] at (0.75,-5.25) {\textbf{FR6} always lands};
+    \node[anchor=west, font=\footnotesize, black!70] at (0.75,-5.62) {every flight, every abort};
+    \draw[rounded corners=3pt, green!50!black, fill=green!6] (0,-6.85) rectangle (6.3,-6.0);
+    \fill[green!50!black] (0.4,-6.425) circle (0.22);
+    \node[white, font=\small] at (0.4,-6.425) {$\checkmark$};
+    \node[anchor=west, font=\small] at (0.75,-6.25) {\textbf{FR7} approach with a floor};
+    \node[anchor=west, font=\footnotesize, black!70] at (0.75,-6.62) {13 of 19 arrived, closest 1.37\,m};
+    \node[anchor=south west, font=\bfseries] at (6.55,0.15) {Non-functional requirements};
+    \draw[rounded corners=3pt, green!50!black, fill=green!6] (6.55,-0.85) rectangle (12.85,0.0);
+    \fill[green!50!black] (6.95,-0.425) circle (0.22);
+    \node[white, font=\small] at (6.95,-0.425) {$\checkmark$};
+    \node[anchor=west, font=\small] at (7.3,-0.25) {\textbf{NFR1} local inference};
+    \node[anchor=west, font=\footnotesize, black!70] at (7.3,-0.62) {both models on the ground};
+    \draw[rounded corners=3pt, green!50!black, fill=green!6] (6.55,-1.85) rectangle (12.85,-1.0);
+    \fill[green!50!black] (6.95,-1.425) circle (0.22);
+    \node[white, font=\small] at (6.95,-1.425) {$\checkmark$};
+    \node[anchor=west, font=\small] at (7.3,-1.25) {\textbf{NFR2} model not in a loop};
+    \node[anchor=west, font=\footnotesize, black!70] at (7.3,-1.62) {planning only on the ground};
+    \draw[rounded corners=3pt, green!50!black, fill=green!6] (6.55,-2.85) rectangle (12.85,-2.0);
+    \fill[green!50!black] (6.95,-2.425) circle (0.22);
+    \node[white, font=\small] at (6.95,-2.425) {$\checkmark$};
+    \node[anchor=west, font=\small] at (7.3,-2.25) {\textbf{NFR3} validation};
+    \node[anchor=west, font=\footnotesize, black!70] at (7.3,-2.62) {missing rule added in 0.38};
+    \draw[rounded corners=3pt, green!50!black, fill=green!6] (6.55,-3.85) rectangle (12.85,-3.0);
+    \fill[green!50!black] (6.95,-3.425) circle (0.22);
+    \node[white, font=\small] at (6.95,-3.425) {$\checkmark$};
+    \node[anchor=west, font=\small] at (7.3,-3.25) {\textbf{NFR4} safety layer};
+    \node[anchor=west, font=\footnotesize, black!70] at (7.3,-3.62) {12 height aborts, 98 trims};
+    \draw[rounded corners=3pt, green!50!black, fill=green!6] (6.55,-4.85) rectangle (12.85,-4.0);
+    \fill[green!50!black] (6.95,-4.425) circle (0.22);
+    \node[white, font=\small] at (6.95,-4.425) {$\checkmark$};
+    \node[anchor=west, font=\small] at (7.3,-4.25) {\textbf{NFR5} pilot takeover};
+    \node[anchor=west, font=\footnotesize, black!70] at (7.3,-4.62) {link loss: failsafe landed it};
+    \draw[rounded corners=3pt, green!50!black, fill=green!6] (6.55,-5.85) rectangle (12.85,-5.0);
+    \fill[green!50!black] (6.95,-5.425) circle (0.22);
+    \node[white, font=\small] at (6.95,-5.425) {$\checkmark$};
+    \node[anchor=west, font=\small] at (7.3,-5.25) {\textbf{NFR6} replay};
+    \node[anchor=west, font=\footnotesize, black!70] at (7.3,-5.62) {series K and L reproduced};
+  \end{tikzpicture}
+  \caption[Requirements met, at a glance]%
+          {All thirteen requirements of \Cref{sec:requirements} were met,
+           with the key evidence for each; details in
+           \Cref{tab:requirements-met}. Counts combine series K and M.}
+  \label{fig:requirements-met}
+\end{figure}
+
+\section{Comparison with Existing Approaches}
+\label{sec:eval-comparison}
+
+Compared with the other systems of \Cref{sec:comparison}, this system
+limits what the model may answer more strictly than any of them. It is also
+the only one that checks the whole plan, including the order of its steps,
+before anything flies. Both choices have a price. The model can only choose
+from a fixed set of skills, while systems in which the model writes code
+\cite{nunes2025fluc,vemprala2023chatgpt} can also express loops and
+conditions. And the system does not re-plan during the flight, as Inner
+Monologue \cite{huang2022inner} and agent loops \cite{lim2025takingflight}
+do, because planning takes several seconds, which a small drone in the air
+cannot afford to wait.
+
+These choices follow from the focus of this thesis: a small analog
+\ac{FPV} drone that flies comfortably indoors. The interface had to work
+with the hardware such a drone already has, an analog camera, a standard
+flight controller and an \ac{ELRS} radio link, with no companion computer
+on board. Everything that needs computing power, the language model and the
+detector, therefore runs on the ground.
+
+The closest comparison is with Baig et al.\ \cite{baig2026llmdecision},
+because their task is similar and their choice of models is known. In their
+work, models of 20 to 109 billion parameters chose each of six simple
+actions one at a time, and most of them failed to decide when a manoeuvre
+was finished. In this thesis, smaller models of 8 and 21 billion parameters
+choose whole skills, and the plan was right in 20 of 23 and 21 of 24 real
+flights. None of the failures came from ending a manoeuvre, because the
+model never has to decide that; the skills do.
+
+What is left for the model is to pick the right skills in the right order.
+Each model made one mistake at this, always the same one, so code or the
+operator can catch it before takeoff. Keeping the person in view is not the
+model's job either: a fixed correction inside the skill handles it. This is
+exactly the kind of decision Baig et al.\ found their models struggling
+with. Finally, this thesis reports real flights of a small analog \ac{FPV}
+drone without satellite positioning, measured against a tape, including the
+flights that failed. None of the compared drone works does this on hardware
+of this class.
+
+\section{Threats to Validity and Limitations}
+\label{sec:limitations}
+
+\begin{itemize}[leftmargin=*]
+  \item \textbf{Small numbers.} 47 evaluation flights in two series, five
+        flights of series L and about 85 earlier development flights, two
+        rooms, two aircrafts, one pilot.
+  \item \textbf{Cause of the drift.} The centring works for drift but the path the aircraft
+        flew does not.
+  \item \textbf{variation varied.} Vibration, and with it the height
+        error and the drift, varied between sessions. The battery state
+        also varied: in five flights of series M the autopilot reported a
+        low battery.
+  \item \textbf{Repertoire.} The approach works only on an object standing on
+        the floor whose height is known; one instruction class failed on a
+        chair in series K because the detector could not hold it.
+  \item \textbf{No user study.} The original fourth research question, a
+        comparison with a conventional interface, was not investigated.
+\end{itemize}
+
+\section{Summary}
+\label{sec:evaluation-summary}
+
+Two local models planned the flights of two end-to-end series, from typed
+instructions in English and German.
+
+In series K, flown with an earlier version of the system,
+\texttt{qwen3:8b} planned 20 of 23 flights
+correctly, and 16 of these 20 flights were carried out successfully. Every
+flight that did not succeed has one known cause: a rule that was written in
+the prompt but not checked by the validator, a safety limit that
+contradicted a skill's travel budget, a sideways drift caused by vibration,
+and a chair that the detector could not keep track of. Each of these was
+then fixed and tested against the case that had failed.
+
+In series M, flown with the final version, \texttt{gpt-oss:20b} planned 21 of 24
+flights correctly, and all 21 were carried out successfully. These included
+ten of ten approaches. By tape, nine of them ended between $-0.13$ and
+$+0.20$\,m from the requested distance. 
+The only failures of this series were the three refusals of one
+question.
+
+Both language models were reliable. When they made mistakes, the mistakes
+were repeatable and could be fixed by modifying the prompt. What really limited the
+system was the aircraft's estimate of its own movement. The system now works
+around this by steering by what the camera sees instead.

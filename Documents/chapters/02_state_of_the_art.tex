@@ -1,0 +1,389 @@
+\chapter{State of the Art}
+\label{ch:state-of-the-art}
+
+This chapter describes the technical background and reviews the existing work.
+
+\section{Small Multirotors and the ArduPilot Flight Stack}
+\label{sec:fpv-drones}
+
+A cinewhoop is a small \ac{FPV} multirotor with propeller guards
+(\Cref{fig:cinewhoop}). It normally has a flight controller with an \ac{IMU}
+and an analog or digital video transmitter for the \ac{FPV} feed. Open-source
+autopilot firmware, such as PX4 \cite{meier2015px4} or ArduPilot
+\cite{ardupilot2026copter}, runs on the flight controller. It provides state
+estimation and position control, and it can also fly missions, such as
+following a predefined path. Both PX4 and ArduPilot use the \ac{MAVLINK}
+protocol \cite{mavlink2024} to communicate with a ground station or a
+companion computer. A companion computer is usually a single-board computer
+mounted on the aircraft and connected to the flight controller by a serial
+link. It can run software that the flight controller cannot, such as
+perception \cite{ardupilot2026companion}.
+
+\begin{figure}[htbp]
+  \centering
+  \includegraphics[width=0.45\textwidth]{figures/cinewhoop.png}
+  \caption{A cinewhoop-class \ac{FPV} multirotor. Each propeller sits inside
+    a guard, and the camera is mounted at the front.}
+  \label{fig:cinewhoop}
+\end{figure}
+
+This thesis uses ArduPilot Copter (see \Cref{subsec:flight-stack}) and does
+not use a companion computer (see \Cref{sec:no-companion}).
+
+
+\subsection{Guided Flight}
+\label{subsec:autonomy-stack}
+
+ArduPilot offers several flight modes, such as \texttt{STABILIZE},
+\texttt{ALT\_HOLD}, \texttt{LOITER} and \texttt{GUIDED}. In \texttt{GUIDED}
+mode, the drone accepts position, velocity and heading targets in a local
+North-East-Down (\ac{NED}) frame from an external program. That program never
+commands the motors directly. Turning targets into motor outputs remains the
+job of the flight controller and the \acp{ESC}. Middleware such as
+\ac{ROS}~\cite{quigley2009ros} can be placed in between, but it is not
+required. This thesis uses \texttt{GUIDED} mode throughout, because it is the
+mode in which the drone accepts external commands and follows them, while
+the flight controller keeps full responsibility for stabilisation and motor
+control.
+
+\subsection{Flight Without Satellite Positioning}
+\label{subsec:gps-denied}
+
+Position and velocity are usually measured with \ac{GNSS}, which needs a clear view of enough satellites. Indoors, this is rarely available, so the drone has to estimate its motion from other sensors. ArduPilot handles this with its third-generation \ac{EKF} (EKF3), which can fuse an optical flow sensor, a rangefinder, and a compass in place of \ac{GNSS}. The optical flow sensor measures how fast the ground moves through its field of view. A downward-facing rangefinder supplies the height needed to turn that into a velocity, and the compass provides the heading. Additional rangefinders facing forward, sideways, or covering 360\textdegree{} can measure distances to walls and obstacles. Without \ac{GNSS}, however, there is no absolute position reference: the estimator integrates velocity over time, so the position slowly drifts. 
+
+As none of the sensors is perfect, fusing a number of sensors reduces the effect of a single bad one (e.g. a compass which is going to be disturbed by magnetic interference). The estimator will also apply a weighting to each measurement based on the noise level it is programmed to expect. A sensor bias that is outside of that model is therefore not regarded as an error and will be incorporated as real motion and thus can affect the flight. 
+
+Among many other possibilities, optical flow is a well-established method of navigation for micro air
+vehicles. Zufferey and Floreano \cite{zufferey2006fly} flew a 30\,g aircraft in the 16×16m room
+ that avoided collisions using optical flow and inertial sensing.
+Honegger et al.\ \cite{honegger2013px4flow} then developed PX4FLOW, an
+embedded sensor that computes gyro-compensated optical flow on a
+microcontroller and uses a distance sensor to convert it into metric
+velocity and they found that the flow estimation performance is comparable to that of typical optical mouse sensors and that it can also work in normal indoor environments without strong infrared lighting. 
+McGuire et al.\ \cite{mcguire2017pocket} later flew a 40\,g pocket
+drone fully autonomously, using optical flow and stereo vision computed on a
+4\,g camera module. Their work showed that flow-based velocity estimation
+suits the weight and compute limits of very small drones. Visual-inertial
+odometry, such as VINS-Mono \cite{qin2018vins}, is the main alternative: it
+fuses camera images with \ac{IMU} data to estimate the full pose, but it needs
+an onboard computer powerful enough to run it. This thesis instead uses
+downward-facing optical flow and rangefinder modules (MicoAir MTF-01P
+\cite{micoair2026mtf01p} and MTF-02P \cite{micoair2026mtf02p}), which provide
+metric velocity directly to the flight controller, with no onboard computer
+required.
+
+
+\subsection{Radio Link}
+\label{subsec:radio-link}
+
+Of the many \ac{RC} links available, this thesis uses
+ExpressLRS~\cite{expresslrs2026}, an open-source long-range \ac{RC} system. In
+its \ac{MAVLINK} mode, a single link carries both the pilot's stick inputs and
+a bidirectional \ac{MAVLINK} stream, so a ground station program can command
+the aircraft without a second radio. This suits the thesis well, because it
+keeps the number of components on the aircraft to a minimum. ExpressLRS is
+also widely used in the \ac{FPV} community, so the software developed here can
+be used on many existing drones with little effort. The price is bandwidth:
+the link carries only a few telemetry messages per second, far less than a
+wired companion computer receives. For higher throughput, the ExpressLRS
+documentation recommends Gemini dual-band mode, or
+2.4\,GHz with the \texttt{F1000} or \texttt{333Hz Full} packet
+rate~\cite{expresslrs2026mavlink}. Gemini is rarely used in \ac{FPV} and
+requires a larger dual-band receiver, so this thesis uses 2.4\,GHz ExpressLRS at
+\texttt{333Hz Full}, which offers a reasonable compromise between bandwidth
+and compatibility. \Cref{fig:elrs-mavlink} shows this setup: the handheld
+transmitter relays \ac{MAVLINK} telemetry from the aircraft to a ground
+station over the same ExpressLRS link that carries the stick inputs.
+
+\begin{figure}[htbp]
+  \centering
+  \includegraphics[width=0.7\textwidth]{figures/elrs_mavlink_setup.png}
+  \caption[MAVLink telemetry over ExpressLRS]%
+          {\ac{MAVLINK} telemetry over an ExpressLRS radio link. The aircraft
+           and the handheld transmitter exchange stick inputs and telemetry by
+           radio, and the transmitter forwards the telemetry to a ground
+           station running ArduPilot-compatible software. Source:
+           \cite{baun2026aidrones}.}
+  \label{fig:elrs-mavlink}
+\end{figure}
+
+\subsection{Safety Constraints and Regulation}
+\label{subsec:safety-regulation}
+
+A command interface must respect the autopilot's own protective functions:
+the geofence, the \ac{RC} and ground station failsafes, and the battery
+failsafe. When one of them triggers, ArduPilot can be configured to take no
+action, to land, or to return to the launch point
+\cite{ardupilot2026radiofailsafe,ardupilot2026batteryfailsafe}. Return to
+launch needs a reliable position estimate, usually from \ac{GNSS}
+\cite{ardupilot2026rtl}, and the altitude fence is measured from a home
+position that does not exist without \ac{GNSS}
+(\Cref{sec:validation-implementation}). Indoors, landing in place is
+therefore the only failsafe action that always works.
+\Cref{sec:safety-concept} describes how this thesis combines the autopilot's
+failsafes with its own safety checks.
+
+The EU drone regulation does not apply to indoor flight, so no license is
+required to fly such an aircraft indoors \cite[GM1 Article~1]{easa2019amc947}.
+However, the radio link rules apply indoors just as they do outdoors, and the
+operator must still fly the aircraft safely, without risk to people or
+property.
+
+\section{Natural Language Interfaces for Robotics}
+\label{sec:nli-robotics}
+
+Early natural language interfaces turned sentences into robot actions using
+hand-written grammars or semantic parsers. These methods were fast and
+predictable, but every command had to be defined in advance, which limited
+what users could say. \acp{LLM} removed this limitation and brought a new one
+with it: the model can answer with any text at all.
+
+But LLMs also come with some problems; they can hallucinate or find a reasonable solution to a task that is not possible in certain environments, or the robot may simply not be capable of doing it. SayCan \cite{ahn2022saycan} addressed this problem by letting the model score a fixed set of skills and combining the score with a learned estimate of whether each skill can succeed in the current state. 
+ProgPrompt \cite{singh2023progprompt} and Code as
+Policies \cite{liang2023code} let the model write a program over a library of
+robot functions. RT-2 \cite{brohan2023rt2} goes furthest: it is a vision-language-action
+model that outputs robot actions directly.
+
+Most of these works share two limitations. The first is computing power:
+most of them depend on large models running on remote servers. The second is
+correctness. The lower the level at which a model's output acts on the robot,
+the more directly its mistakes affect safety. A model that outputs velocities
+or motor commands can crash the drone with a single wrong answer, while a
+model that outputs a high-level plan leaves room to check that plan first.
+This thesis therefore keeps the \ac{LLM} at the highest level: it is asked
+only for a plan, and every plan is verified (\Cref{subsec:plan-validation}) before the drone takes off (\Cref{sec:safety-concept}).
+
+
+\section{Language Model Interfaces for Drones}
+\label{sec:nli-drones}
+
+Giving a language model the ability to `see' and fly is not new. There has
+been a lot of recent work on using \acp{LLM} to control drones. Much of the
+earlier work used remote models \cite{vemprala2023chatgpt,chen2023typefly},
+but more recent systems run the model locally, as open-source local models
+have become smaller and their performance has improved. FLUC
+\cite{nunes2025fluc} is a system that connects an open model (served by
+Ollama) to ArduPilot via MAVProxy. The model is then able to write Python
+mission code using a predefined function library. They looked at three local
+models (Llama~3.2, Qwen~2.5 and Gemma~2) and showed that one model can be
+better than another in different circumstances. Lim et al.\
+\cite{lim2025takingflight} integrated PX4, ROS~2 and a local \ac{LLM} with a
+\ac{VLM}. They evaluated this in simulation and on a custom aircraft, and
+demonstrated that a drone guided by an \ac{LLM} and a \ac{VLM} can create a
+path that avoids an obstacle and then approach an object. For this task, the
+quadcopter carries a Jetson Orin Nano as its companion computer and a ZED
+Mini camera.
+
+The work closest to this thesis is by Baig et al.\
+\cite{baig2026llmdecision}. In their system, an object detector (YOLOE)
+describes what the camera sees, including the distance to each object. At
+every step, the language model receives this description and its last few
+actions, and chooses one of six actions: turn left, turn right, hover, move
+forward, descend or land. PX4 then carries out the selected action.
+
+The authors tested the system in a realistic simulation with a single
+mission, ``land on a couch'', and ran it ten times with each of four open
+models. One model got it right nine times out of ten; the others mostly did
+not. The failures were all similar. One model descended correctly but never
+gave the command to land. Another could not tell when it was centered over
+the target, and a third never got centered at all. In other words, the
+models failed at controlling the drone step by step and at deciding when to
+stop. In this thesis, these tasks are handled by the skills, not by the
+model. Baig et al.\ also name the automatic generation of the step list as
+future work (which is the task of the planner in this thesis).
+
+Another difference is the aircraft. This thesis targets small \ac{FPV}
+drones with an analog camera, of the kind already common among \ac{FPV}
+pilots. The interface is designed to work with a typical \ac{FPV} drone: it
+needs no companion computer or extra sensors on the aircraft beyond those
+described in \Cref{sec:fpv-drones}, so it can be added to many existing drones
+with little effort.
+
+\section{Large Language Models and Local Inference}
+\label{sec:llms}
+
+Modern language models are built on the transformer architecture
+\cite{vaswani2017attention}. Some model families, such as Llama
+\cite{touvron2023llama} and Qwen \cite{yang2025qwen3}, publish their weights
+openly, so anyone can download them and run them on their own computer. To
+make the models fit into the memory of an ordinary computer, the weights are
+usually compressed (quantized) to four or eight bits. Two common tools for
+running such models are \texttt{llama.cpp} \cite{llamacpp2023} and Ollama
+\cite{ollama2024}.
+
+Some models use a mixture-of-experts design, in which some portion of the model becomes 
+active for each token it produces. One example is \texttt{gpt-oss-20b} has 21 billion parameters,
+but only 3.6 billion of them are active for each token, and its publisher
+states that it runs within 16\,GB of memory. This has a useful consequence:
+the memory a model needs depends on all of its weights, but its speed depends
+mainly on the active ones, and on how long the model reasons before it
+answers. In this work, the 21-billion-parameter model performed faster than
+a standard model with eight billion parameters
+(\Cref{subsec:res-planner}).
+
+\section{Open-Vocabulary Detection and Camera Models}
+\label{sec:perception-sota}
+
+To act on an instruction the drone needs to know what it's seeing. The conventional approach to this has been to use a pretrained model to detect objects in a video. So, to act on the instruction "find a chair," one would need a pretrained model that can detect a chair. That problem is now solved with open-vocabulary detectors which accept the class name as text (i.e. chair, person, drone) at runtime. YOLOE \cite{wang2025yoloe} does this at the speed of a conventional pretrained detector and is now a very widely used implementation. \cite{ultralytics2023}.
+
+In this thesis, detection is not enough; it is also important to detect the object's direction. To know it, camera parameters such as focal length are also important. Camera calibration can provide this information, such as checkerboard calibration from several angles \cite{zhang2000flexible}. But as FPV cameras typically use wide-angle lenses, Kannala and Brandt \cite{kannala2006generic} fits better with this thesis. As FPV drone cameras are typically mounted at a higher angle, and this model does not consider the camera angle relative to the drone frame, it is important to measure the camera angle relative to the drone separately.
+
+To tell the drone to approach, we also need to measure the distance of an object from the camera lens, but this is normally done with a stereo depth camera or TOF camera. In this thesis, because the drone is expected to be small, only FPV feed from a single camera is used, but this comes at the cost of lower accuracy than depth cameras. 
+There are three common approaches:
+\begin{itemize}
+  \item \textbf{Known size.} If the real size of the object is known, its
+    size in the picture gives its distance \cite{hartley2004multiple}. This 
+    fails when the object is only partly in view. And we can expect the object to 
+    be onle party in view when the drone is too close or the object is big enough.
+  \item \textbf{Parallax.} If the camera moves sideways by a known amount,
+    the object shifts in the picture, and the shift gives the distance by
+    triangulation \cite{hartley2004multiple}. This
+    only works if the camera's heading is known very precisely, more
+    precisely than the small angle by which the object shifts.
+  \item \textbf{Known height.} If the height of one point on the object (for
+    example, a person's head) and the height of the camera are both known,
+    the angle at which the camera sees that point gives the distance
+    directly. Driver-assistance systems use the same geometry to measure the
+    distance to a car from the point where it touches the road
+    \cite{stein2003vision}:
+\end{itemize}
+\begin{equation}
+  d \;=\; \frac{h_\mathrm{object} - h_\mathrm{camera}}{\tan\epsilon},
+  \label{eq:head-range}
+\end{equation}
+where $\epsilon$ is the angle of the point above the horizontal. This angle
+includes both the tilt at which the camera is mounted and the pitch of the
+aircraft. This thesis tested all three approaches on its aircraft
+(\Cref{subsec:res-range}).
+
+Flying toward an object while keeping it in view is harder than it sounds.
+A common solution is visual servoing \cite{chaumette2006visual}. The idea is
+simple: the drone looks at the picture, checks how far the object is from
+where it should be, and steers to bring it back. Because the drone steers by
+what the camera actually sees, and not by where it thinks it is, small errors
+in its own position or heading do not add up over time.
+
+With the prototype 2.2-inch cinewhoop used in this thesis, does not have many 
+sensors to fuse and estimate its position. It has no \ac{GNSS}, no stereo camera. 
+The only sensors it has are the \ac{IMU}, a downward-facing optical flow sensor,
+ and a downward-facing rangefinder. With these three sensors, 
+ the aircraft can estimate its position relative to where it started, 
+ but this estimate drifts over time. Visual servoing is therefore a good choice for
+  keeping an object in view while approaching it. (\Cref{subsec:e2e-slide}).
+This thesis uses the simplest version of this idea. During an approach, the
+drone only turns left or right to keep the object in the middle of the
+picture (\Cref{subsec:execution}). 
+
+\section{Comparison of Existing Approaches}
+\label{sec:comparison}
+
+The approaches are compared on six criteria that follow from the problem
+statement: where the \ac{LLM} model runs; what the model produces; a validator checks
+ that output before it is executed; what was controlled with the model; 
+ and whether flights or runs on real
+hardware or in simulation. \Cref{tab:approach-comparison}
+
+\begin{table}[htbp]
+  \centering
+  \footnotesize
+  \caption[Comparison of natural language control approaches]%
+          {Comparison of natural language control approaches for robots and
+           drones. Checked: whether a validator checks the model's
+           output before execution. Real: whether runs on real hardware are
+           reported. ?: not yet verified. Source: own representation based on
+           the cited publications.}
+  \label{tab:approach-comparison}
+  \begin{tabularx}{\textwidth}{@{}>{\raggedright\arraybackslash}p{2.3cm}>{\raggedright\arraybackslash}p{1.9cm}>{\raggedright\arraybackslash}X c >{\raggedright\arraybackslash}X c@{}}
+    \toprule
+    Approach & Model location & Model output & Checked & Platform & Real \\
+    \midrule
+    SayCan \cite{ahn2022saycan} & remote, large & choice among skills, weighted by affordance & partly & mobile manipulator & yes \\
+    Code as Policies \cite{liang2023code} & remote & program over a robot \ac{API} & no & robot arms & yes \\
+    Inner Monologue \cite{huang2022inner} & remote & skill sequence, re-planned from feedback & no & robot arms & yes \\
+    RT-2 \cite{brohan2023rt2} & large, server & low-level actions & no & robot arm & yes \\
+    Vemprala et al.\ \cite{vemprala2023chatgpt} & remote & code over a function library & no & simulated and real drone & yes \\
+    TypeFly \cite{chen2023typefly} & remote & program in a small language & partly & commercial small drone & yes \\
+    FLUC \cite{nunes2025fluc} & local (Ollama) & Python mission code over a function library & no & ArduPilot, software-in-the-loop simulation & no \\
+    Lim et al.\ \cite{lim2025takingflight} & local (Ollama), ground workstation & tool calls in an agent loop & ? & PX4, ROS~2, simulation and a quadcopter with an on-board Jetson & yes \\
+    Baig et al.\ \cite{baig2026llmdecision} & open models, 20--109\,B & one of six actions per step & no & PX4, simulation only & no \\
+    \midrule
+    This thesis & operator's computer, 8\,B and 21\,B (3.6\,B active) & list of skill calls, asked once & yes & ArduPilot, 2.2-inch \ac{FPV}, indoor, no \ac{GNSS}, no companion computer & yes \\
+    \bottomrule
+  \end{tabularx}
+\end{table}
+
+\Cref{fig:approach-matrix} condenses the table into six yes-or-no
+properties. Only this thesis has all six.
+
+% Symbols for the comparison matrix: full, partial, none, not verified.
+\newcommand{\cmpyes}{\tikz[baseline=-0.6ex]\fill (0,0) circle (0.9ex);}
+\newcommand{\cmppart}{\tikz[baseline=-0.6ex]{\draw (0,0) circle (0.9ex);
+  \fill (0,-0.9ex) arc (-90:90:0.9ex) -- cycle;}}
+\newcommand{\cmpno}{\tikz[baseline=-0.6ex]\draw (0,0) circle (0.9ex);}
+\newcommand{\cmpunk}{\textbf{?}}
+
+\begin{figure}[htbp]
+  \centering
+  \footnotesize
+  \renewcommand{\arraystretch}{1.3}
+  \setlength{\tabcolsep}{7pt}
+  \begin{tabular}{@{}l*{6}{c}@{}}
+    & \begin{tabular}[b]{@{}c@{}}Local\\model\end{tabular}
+    & \begin{tabular}[b]{@{}c@{}}Fixed\\actions\end{tabular}
+    & \begin{tabular}[b]{@{}c@{}}Output\\checked\end{tabular}
+    & \begin{tabular}[b]{@{}c@{}}Aerial\\robot\end{tabular}
+    & \begin{tabular}[b]{@{}c@{}}Real\\hardware\end{tabular}
+    & \begin{tabular}[b]{@{}c@{}}Analog\\\acs{FPV} video\end{tabular} \\
+    \midrule
+    SayCan \cite{ahn2022saycan}                 & \cmpno   & \cmpyes  & \cmppart & \cmpno  & \cmpyes & \cmpno  \\
+    Code as Policies \cite{liang2023code}       & \cmpno   & \cmpno   & \cmpno   & \cmpno  & \cmpyes & \cmpno  \\
+    Inner Monologue \cite{huang2022inner}       & \cmpno   & \cmpyes  & \cmpno   & \cmpno  & \cmpyes & \cmpno  \\
+    RT-2 \cite{brohan2023rt2}                   & \cmpno   & \cmpno   & \cmpno   & \cmpno  & \cmpyes & \cmpno  \\
+    Vemprala et al.\ \cite{vemprala2023chatgpt} & \cmpno   & \cmpno   & \cmpno   & \cmpyes & \cmpyes & \cmpno  \\
+    TypeFly \cite{chen2023typefly}              & \cmpno   & \cmppart & \cmppart & \cmpyes & \cmpyes & \cmpno  \\
+    FLUC \cite{nunes2025fluc}                   & \cmpyes  & \cmpno   & \cmpno   & \cmpyes & \cmpno & \cmpno  \\
+    Lim et al.\ \cite{lim2025takingflight}      & \cmpyes  & \cmppart & \cmpunk  & \cmpyes & \cmpyes & \cmpno  \\
+    Baig et al.\ \cite{baig2026llmdecision}     & \cmpyes  & \cmpyes  & \cmpno   & \cmpyes & \cmpunk & \cmpno  \\
+    \midrule
+    \textbf{This thesis}                        & \cmpyes  & \cmpyes  & \cmpyes  & \cmpyes & \cmpyes & \cmpyes \\
+  \end{tabular}
+  \caption[Comparison matrix of natural language control approaches]%
+          {Properties of the approaches in \Cref{tab:approach-comparison}.
+           Local model: the model runs locally or is an open model.
+           Fixed actions: the model's output is limited to predefined skills
+           or actions. Output checked: a deterministic layer checks the
+           output before execution. Real hardware: runs on real hardware are
+           reported. Analog \acs{FPV} video: the system works from the analog
+           video feed of a standard \acs{FPV} drone.
+           \cmpyes{}~yes, \cmppart{}~partly, \cmpno{}~no, \cmpunk{}~not yet
+           verified. Source: own representation based on the cited
+           publications.}
+  \label{fig:approach-matrix}
+\end{figure}
+
+\section{Research Gap}
+\label{sec:research-gap}
+
+As \acp{LLM} with fewer parameters (3--100\,B) become increasingly good at
+handling tasks and reasoning, they are no longer rare in research. FLUC and
+Lim et al.\ provide open models via Ollama, and Baig et al.\ showed the
+performance of four open models on a drone-flying task. What no system in
+the reviewed literature brings together is a locally running model whose
+output is restricted to a predefined list of skills, an open autopilot on a
+small airframe with no satellite positioning and only an analog \ac{FPV}
+camera as its view of the room, and an evaluation from actual flights that
+can separate errors in the plan from errors in the flight and report both.
+The systems most similar in architecture \cite{ahn2022saycan} are neither
+aerial nor local. This thesis is about that particular combination.
+
+\section{Summary}
+\label{sec:sota-summary}
+
+This chapter leads to three main observations. First, the flight controller
+accepts only a small, clearly defined set of commands called skills, which makes it a
+good basis for a safe interface. Second, without \ac{GNSS} the drone's own
+estimate of where it is can be wrong, so it cannot be fully trusted. Third,
+language models are good at planning, but they can hallucinate and be wrong,
+ so their output cannot be trusted either. The interface must therefore 
+ checked before the drone acts on it. The next chapter turns
+these three observations into requirements for the system.

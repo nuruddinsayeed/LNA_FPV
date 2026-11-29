@@ -1,0 +1,584 @@
+\chapter{Design}
+\label{ch:design}
+
+This chapter derives the requirements from the research questions and the
+gap identified in \Cref{sec:research-gap}, and develops a design that
+satisfies them. Alternatives are discussed explicitly, because the reasoning
+behind a rejected option is as informative as the chosen one; three of them
+were rejected only after they had been built and measured.
+
+\section{Constraints of the Platform}
+\label{sec:constraints}
+
+As the target platform was a small FPV aricraft for indoor flying, the design was shaped by what it can carry
+ and what it can measure. The five properties of the target platform shaped 
+ the design more than any property of the language model.
+
+\begin{itemize}[leftmargin=*]
+  \item \textbf{No satellite positioning.} The aircraft flies indoors where 
+  GNSS is weak or unavailable. Its position is dead reckoning from optical
+   flow; its height comes from a rangefinder, and its heading from the compass.
+  \item \textbf{No on-board computer.} Nothing above the autopilot is
+        carried by the aircraft; all computation above it runs on the
+        ground station. This is a choice as much as a constraint: it is make the drone
+        lightweight and small, like 2.2-inch (\Cref{sec:no-companion}).
+        what makes the 2.2-inch airframe possible
+        (\Cref{sec:no-companion}).
+  \item \textbf{One low-rate link.} The \ac{ELRS} MAVLink link delivers
+        the drone telemetry over the remote control signals, including position
+         and attitude about four times per second
+        (\Cref{sec:vehicle-interface}). Anything that needs a fast loop must
+        stay in the autopilot.
+  \item \textbf{Analog video as the only view.} The camera picture reaches
+        the ground station through \ac{FPV} goggles and a capture card, with
+        a delay that no timestamp in the software can see. There is no depth
+        sensor and every distance to an object must be inferred from the picture.
+  \item \textbf{An unreliable heading and an unseen slide.} The compass
+        heading can drift and is re-aligned during turns.
+        (\Cref{subsec:res-heading}). Any method that needs the heading to a
+        degree is ruled out, and the direction to an object cannot be kept
+        by the estimate: it has to be measured again by the camera.
+\end{itemize}
+
+\section{No Companion Computer}
+\label{sec:no-companion}
+
+The usual way to achieve autonomous flight beyond the autopilot modes of
+the firmware is to add a companion computer to the aircraft. The flight
+controller and the \acp{ESC} together handle the low-level tasks: they set
+the motor speeds and stabilize the drone using the \ac{IMU} and other
+sensors for estimating its position, such as optical flow, a rangefinder
+and \ac{GNSS}. The flight controller does not have enough computing power
+for heavier tasks such as perception, so this work needs an additional
+computer on the aircraft, such as a Raspberry Pi or an NVIDIA Jetson, often
+with sensors of its own such as a stereo camera. Open-source firmware such
+as ArduPilot and PX4 communicates with this computer over \ac{MAVLINK}
+\cite{ardupilot2026companion}, so the companion computer can send
+higher-level commands that let the drone fly autonomously. In this way,
+the drone can keep flying autonomously even when there is no \ac{RC} link.
+Research aircraft on an open autopilot are commonly built this way, even
+when the language model itself stays on the ground. Lim et al.\
+\cite{lim2025takingflight} fly a quadcopter of 0.56\,m span with a Pixhawk
+6C Mini flight controller, an NVIDIA Jetson Orin Nano developer kit as its
+on-board computer, and a ZED Mini camera for \ac{VIO}; their language and
+vision-language models run on a workstation with a desktop graphics card,
+reached over a local network. Herold \cite{herold2026drone} also used a
+companion computer in a prototype, a 3.5-inch cinewhoop for following a
+person with ArduPilot. The author's earlier indoor prototype followed the
+same pattern (\Cref{fig:companion-photos}a): an 8-inch quadcopter with a
+Raspberry Pi~5 on board that read an Arducam \ac{ToF} depth camera, closed
+a blob-following loop on the aircraft itself, and could follow a person.
+The other route in the literature is a small drone that streams its camera
+picture to the ground, as in TypeFly \cite{chen2023typefly}.
+
+This thesis takes the second route, but with an open autopilot, an \ac{RC}
+link and an aircraft built for the purpose. Nothing above the autopilot is
+carried by the aircraft (\Cref{fig:companion-photos}b,
+\Cref{fig:companion-split}): FPV vidoe gets to the computer via the video
+transmitter and FPV goggles. The ground station reaches the drone through 
+the \ac{ELRS} link that carries telimetry of the drone(\Cref{subsec:radio-link}). 
+The aircraft
+carries what an \ac{FPV} aircraft carries anyway, namely flight controller,
+receiver, camera and video transmitter, and one sensor of 8\,g for optical
+flow and height (\Cref{subsec:airframes}). \Cref{tab:companion} compares the
+two divisions of labour. Without a companion computer the aircraft can be
+much smaller: \Cref{fig:size-comparison} shows a 8-inch prototype
+and the 2.2-inch aircraft of this thesis side by side.
+
+\begin{figure}[htbp]
+  \centering
+  \begin{subfigure}[t]{\textwidth}
+    \centering
+    \includegraphics[width=0.92\linewidth]{figures/companion_drone.png}
+    \caption{8-inch prototype, with a Raspberry Pi~5
+      as companion computer and an Arducam \acs{ToF} camera.}
+    \label{fig:companion-photo}
+  \end{subfigure}
+
+  \vspace{5mm}
+  \begin{subfigure}[t]{\textwidth}
+    \centering
+    \includegraphics[width=0.92\linewidth]{figures/airframe_22in.png}
+    \caption{The 2.2-inch aircraft of this thesis: flight controller,
+      receiver, camera and one flow sensor, no computer.}
+    \label{fig:companion-thesis}
+  \end{subfigure}
+  \caption[A drone with a companion computer and the aircraft of this thesis]%
+          {A drone with a companion computer (a) and the aircraft of this
+           thesis (b) 2.2 inch drone of this thisis.}
+  \label{fig:companion-photos}
+\end{figure}
+
+\begin{figure}[htbp]
+  \centering
+  \includegraphics[width=0.6\textwidth]{figures/size_comparison.png}
+  \caption[Size of the two aircraft]%
+          {8-inch prototype with a companion computer
+           (top) and the 2.2-inch aircraft of this thesis (bottom),
+           photographed together to show the difference in size.}
+  \label{fig:size-comparison}
+\end{figure}
+
+\begin{figure}[htbp]
+  \centering
+  \resizebox{\linewidth}{!}{%
+  \begin{tikzpicture}[
+      font=\small,
+      main/.style={draw, rounded corners=2pt, minimum height=12mm,
+                   text width=34mm, align=center, fill=black!6},
+      gs/.style={draw, rounded corners=2pt, minimum height=11mm,
+                 text width=60mm, align=center, fill=white},
+      sens/.style={draw, rounded corners=2pt, minimum height=9mm,
+                   text width=22mm, align=center, font=\footnotesize,
+                   fill=white},
+      arr/.style={-{Stealth[length=2mm]}, semithick},
+      both/.style={{Stealth[length=2mm]}-{Stealth[length=2mm]}, semithick},
+      lbl/.style={font=\footnotesize}]
+    % ----- left: with a companion computer
+    \node[gs] (gl) at (2.3,0) {Ground station\\{\footnotesize monitoring;}};
+    \node[font=\small\bfseries, above=2mm of gl] {With a companion computer};
+    \node[main] (cc) at (3.8,-3.0) {Companion computer\\{\footnotesize perception, estimation, autonomy}};
+    \node[main] (fl) at (3.8,-5.5) {Flight controller\\{\footnotesize \acs{EKF}, position control}};
+    \node[sens] (dc) at (0,-3.0) {depth, stereo or \acs{VIO} camera};
+    \node[sens] (sl) at (0,-5.5) {autopilot sensors};
+    \draw[arr] (dc) -- (cc);
+    \draw[arr] (sl) -- (fl);
+    \draw[both] (cc) -- node[lbl, right=1mm, align=left]{serial\\\acs{MAVLINK}} (fl);
+    \draw[both] (gl.south -| cc) -- node[lbl, left=1mm, align=right, pos=0.4]{Wi-Fi or\\telemetry radio} (cc);
+    \node[draw, dashed, rounded corners=2pt, inner sep=3mm,
+          fit=(cc)(fl)(dc)(sl),
+          label={[font=\footnotesize]below:aircraft}] {};
+    % ----- right: this thesis
+    \node[gs] (gr) at (10.1,0) {Ground station\\{\footnotesize planner, perception, skills, arbiter}};
+    \node[font=\small\bfseries, above=2mm of gr] {This thesis};
+    \node[main] (fr) at (11.6,-5.5) {Flight controller\\{\footnotesize \acs{EKF}, position control}};
+    \node[sens] (cam) at (7.9,-3.0) {analog \acs{FPV} camera and transmitter};
+    \node[sens] (sr) at (7.9,-5.5) {Position estimation:\\flow sensor, rangefinder, \acs{IMU}};
+    \draw[arr] (sr) -- (fr);
+    \draw[arr] (cam) -- node[lbl, right=1mm, align=left, pos=0.5]{analog\\video} (gr.south -| cam);
+    \draw[both] (gr.south -| fr) -- node[lbl, left=1mm, align=right, pos=0.17]{\acs{MAVLINK}\\via \acs{ELRS}} (fr);
+    \node[draw, dashed, rounded corners=2pt, inner sep=3mm,
+          fit=(fr)(cam)(sr),
+          label={[font=\footnotesize]below:aircraft}] {};
+  \end{tikzpicture}}
+  \caption[High-level architecture with and without a companion computer]%
+          {Architecture with a companion computer (left) and in this
+           thesis (right). Grey: where perception and autonomy run on the
+           aircraft. In this thesis the aircraft carries only the flight
+           controller and its sensors; perception, skills and planning run
+           on the ground station and reach the autopilot as \acs{MAVLINK}
+           messages over the \acs{ELRS} link.}
+  \label{fig:companion-split}
+\end{figure}
+
+\begin{table}[htbp]
+  \centering
+  \small
+  \caption[Companion computer and ground station compared]%
+          {A companion computer on the aircraft compared with the ground
+           station of this thesis.}
+  \label{tab:companion}
+  \begin{tabularx}{\textwidth}{@{}>{\raggedright\arraybackslash}p{3.3cm}>{\raggedright\arraybackslash}X>{\raggedright\arraybackslash}X@{}}
+    \toprule
+    & With a companion computer & This thesis \\
+    \midrule
+    On the aircraft            & flight controller, \acs{SBC} with its power supply and sensors & flight controller, receiver, camera, video transmitter, flow sensor \\
+    Sensors for perception     & depth, stereo or \acs{VIO} camera on the \acs{SBC} & analog \acs{FPV} camera, seen on the ground \\
+    Perception and skills      & on the aircraft & on the ground station \\
+    Language model             & usually on the ground or remote \cite{lim2025takingflight,chen2023typefly} & on the ground station, before takeoff \\
+    State seen by the skills   & over a cable, at the rate of a serial link & over the radio, about 4\,Hz \\
+    Picture seen by perception & over a cable, on board & over analog radio, goggles and capture card, about 0.18\,s late \\
+    Radio link lost            & on-board autonomy continues & autopilot failsafe only: land \\
+    Airframe in this comparison & 0.56\,m span \cite{lim2025takingflight} & 2.2-inch cinewhoop \\
+    \bottomrule
+  \end{tabularx}
+\end{table}
+
+\paragraph{What it makes possible.} The size of the aircraft. A companion
+computer adds a board, its power supply and its cabling, often also cooling,
+to an airframe whose payload margin is small. The smallest boards would fit
+physically: a Raspberry Pi Zero~2~W measures 65$\times$30\,mm
+\cite{rpi2026zero2w}, and a VOXL~2, companion computer and flight controller
+on one board, weighs 16\,g and draws up to 7\,W \cite{modalai2026voxl2}.
+The computation of this thesis is another matter. The Pi Zero~2~W has
+512\,MB of memory \cite{rpi2026zero2w}, while the four-bit weights of the
+planner model \texttt{qwen3:8b} alone take 5.2\,GB \cite{ollama2026qwen3},
+and \texttt{gpt-oss:20b} needs about 16\,GB (\Cref{sec:llms}). Boards that can
+hold and run such a model, such as a Jetson Orin Nano module at 7 to 25\,W
+\cite{nvidia2026orin}, need a carrier board and cooling and belong on
+airframes of the size flown by Lim et al. In this thesis, the ground station
+is an Apple Mac mini with an M4 Pro chip and 24\,GB of memory, which runs
+both the language model and the YOLOE detector \cite{wang2025yoloe} that
+analyzes the video (\Cref{tab:platform}). There, the same
+computation costs no flight time and no payload: the model plans before
+takeoff, in 5.5 to 49.2\,s with \texttt{qwen3:8b} and 3.0 to 13.2\,s with
+\texttt{gpt-oss:20b} (\Cref{subsec:e2e-planning}), and the detector processes 15 to 16
+pictures per second on the processor (\Cref{subsec:e2e-flight}).
+
+\paragraph{What it costs.} Every loop above the autopilot now runs through
+the radio. The skills see the aircraft's position and attitude about four
+times per second (\Cref{sec:vehicle-interface}), and the picture reaches the
+detector through goggles and a capture card up to about 0.18\,s late
+(\Cref{subsec:res-perception-ground}). A loss of the link, or of the program
+on the ground, leaves only the autopilot's own failsafes
+(\Cref{sec:validation-implementation}), where a companion computer would
+keep its perception and its checks on board. But there is no effect of losing 
+or latency of planning, because the model is asked only once, before takeoff, and 
+the plan is fixed for the flight.
+\section{Requirements}
+\label{sec:requirements}
+
+\subsection{Functional Requirements}
+\label{subsec:functional-requirements}
+
+\begin{itemize}[leftmargin=*]
+  \item \textbf{FR1:} The system takes a freeform instruction as text (in English or German).
+  \item \textbf{FR2:} The system takes an instruction and turns it into a plan; a plan being an ordered list of calls to pre-defined skills with parameters that match the schema of each skill.
+  \item \textbf{FR3:} The system refuses an instruction because the available skills are not capable of carrying it out, giving a reason for the refusal rather than just carrying out part of the instruction.
+  \item \textbf{FR4:} The plan is displayed to the operator and is only flown upon explicit confirmation.
+  \item \textbf{FR5:} The system can use the on-board camera to search for an object named in the instruction, can terminate the search when the object is found and can then turn the aircraft towards it.
+  \item \textbf{FR6:} Every flight ends in a landing (whether the plan was completed, a step failed or a safety limit was reached).
+  \item \textbf{FR7:} The system can approach a found object to the requested distance and will never get closer than a fixed floor regardless of what is requested.
+\end{itemize}
+
+\subsection{Non-Functional Requirements}
+\label{subsec:nonfunctional-requirements}
+
+\begin{itemize}[leftmargin=*]
+  \item \textbf{NFR1:} All inference runs on hardware under the operator's
+        control; no internet connection is required.
+  \item \textbf{NFR2:} The language model is not part of any control loop.
+        Its response time may delay the start of a flight but must not
+        affect a flight in progress.
+  \item \textbf{NFR3:} No model output reaches the flight controller without
+        passing deterministic validation.
+  \item \textbf{NFR4:} A deterministic safety layer bounds every command sent
+        to the autopilot, independently of where the command came from.
+  \item \textbf{NFR5:} The pilot can take over with the radio at any time.
+  \item \textbf{NFR6:} Every flight is recorded completely enough that the
+        decision logic can be re-run on the recording.
+\end{itemize}
+
+\section{Design Principles}
+\label{sec:principles}
+
+There are five core design principles of the system, and these principles evolved from test results on real flight data.
+
+\paragraph{The model plans; it does not fly.} The \ac{LLM} is asked once, on
+the ground, before the camera is opened and before the aircraft is
+connected. What it returns is treated as untrusted text. In the air the plan
+is fixed and nothing asks the model again.
+
+\paragraph{Everything below the plan is deterministic.} Everything below the
+ plan is deterministic: there are few layers in the system, and only the LLM
+  can reason and choose how to fly the drone, but it works at the highest 
+  level of planning. Every layer below that, i.e., safety arbiter, landing
+   logic, is conventional robotic software.
+
+\paragraph{A rule the model is told is a rule the code checks.} The LLM is free
+ to plan, but the prompt provides it with enough information to generate plans 
+ that the drone can execute correctly. However, every plan must still pass through 
+ the validator before execution, preventing invalid plans from reaching the drone. 
+ During one development iteration, the validation process was relaxed experimentally,
+  resulting in three failed flights.(\Cref{subsec:res-e2e}).
+
+\paragraph{Test on the ground, then fly, then replay.} Each flight is logged so that later versions of the decision logic
+can be re-run on it.
+
+\paragraph{Close a loop on what is measured, not on what is estimated.} The
+state estimate is good for a few seconds but over longer times it is not, because
+the heading drifts and the aircraft slides without the estimate seeing it.
+Whatever has to stay true for longer, such as an object staying ahead of
+the aircraft, is therefore corrected from the camera, which sees the object
+itself, and not held by the estimate. During initial test it was ovserved that
+ a tiny drift of the heading estimate caused the aircraft to drift away from the object it was trying to approach.(\Cref{subsec:res-approach}).
+
+\section{System Architecture}
+\label{sec:architecture}
+
+\Cref{fig:architecture} shows the components and the direction of the data
+between them. The dashed line separates what happens before arming from what
+runs during flight.
+
+\begin{figure}[htbp]
+  \centering
+  \begin{tikzpicture}[
+      font=\small,
+      box/.style={draw, rounded corners=2pt, minimum height=9mm,
+                  text width=36mm, align=center, fill=white},
+      soft/.style={box, fill=black!6},
+      arr/.style={-{Stealth[length=2mm]}, semithick},
+      both/.style={{Stealth[length=2mm]}-{Stealth[length=2mm]}, semithick},
+      node distance=6mm and 10mm]
+    % --- before arming (center column)
+    \node[box] (op) {Operator\\{\footnotesize instructs, confirms}};
+    \node[soft, below=of op] (llm) {Local \acs{LLM}\\{\footnotesize asked once}};
+    \node[box, below=of llm] (val) {Plan validation\\{\footnotesize schemas, order, envelope}};
+    % --- in flight (center column)
+    \node[box, below=16mm of val] (exe) {Executor\\{\footnotesize 10\,Hz, one skill at a time}};
+    \node[box, below=of exe] (arb) {Safety arbiter\\{\footnotesize clamp, block, abort}};
+    \node[box, below=of arb] (veh) {Vehicle interface\\{\footnotesize \acs{MAVLINK}}};
+    \node[soft, below=12mm of veh] (ap) {ArduPilot autopilot\\{\footnotesize \acs{EKF}, position control}};
+    % --- left column
+    \node[box, left=of exe] (wld) {World state\\{\footnotesize pose, height, objects}};
+    \node[box, left=of arb] (per) {Perception\\{\footnotesize detector, tracks, bearing, range}};
+    \node[soft, left=of ap] (cam) {\acs{FPV} camera\\{\footnotesize analog video}};
+    % --- right column
+    \node[box, right=of exe] (skl) {Skills\\{\footnotesize hover, search, face, move, approach}};
+    \node[box, right=of arb] (rec) {Flight recorder\\{\footnotesize ticks, events, plan}};
+    % --- aircraft
+    \node[draw, dashed, rounded corners=2pt, inner sep=2.5mm, fit=(ap)(cam),
+          label={[font=\footnotesize]below:aircraft}] (ac) {};
+    % --- arrows
+    \draw[arr] (op) -- (llm);
+    \draw[arr] (llm) -- (val);
+    \draw[arr] (val) -- node[pos=0.78, right, font=\footnotesize]{confirmed plan} (exe);
+    \draw[arr] (exe) -- node[right, font=\footnotesize]{setpoint} (arb);
+    \draw[arr] (arb) -- (veh);
+    \draw[both] (veh) -- node[right, font=\footnotesize]{\acs{ELRS} link} (ap);
+    \draw[both] (skl) -- (exe);
+    \draw[arr] ([yshift=2mm]wld.east) -- ([yshift=2mm]exe.west);
+    \draw[arr] (per) -- (wld);
+    \draw[arr] (cam) -- node[left, font=\footnotesize, align=right]{goggles,\\capture card} (per);
+    \draw[arr] (veh.west) -- ++(-5mm,0) |- node[pos=0.25, right, font=\footnotesize]{} ([yshift=-2mm]wld.east);
+    \draw[arr] (arb) -- (rec);
+    % --- separation
+    \coordinate (sep) at ($(val.south)!0.38!(exe.north)$);
+    \draw[dashed] ($(sep)+(-64mm,0)$) -- ($(sep)+(64mm,0)$);
+    \node[font=\footnotesize, anchor=south east] at ($(sep)+(64mm,0.3mm)$) {on the ground, before arming};
+    \node[font=\footnotesize, anchor=north east] at ($(sep)+(64mm,-0.3mm)$) {in flight};
+  \end{tikzpicture}
+  \caption[System architecture of the natural language interface]%
+          {System architecture. The language model and the plan validation
+           run once before arming; the executor, the skills and the safety
+           arbiter run during flight and are the same for flights with and
+           without the language model.}
+  \label{fig:architecture}
+\end{figure}
+
+\subsection{Input Layer}
+\label{subsec:input-layer}
+
+Instructions are entered as text on the ground station's command line. Text
+was chosen over speech because it is exact and repeatable, which the
+evaluation needs; a \ac{STT} front-end could be placed in front of it
+without changing anything downstream.
+
+\subsection{Planner: Language Understanding and Grounding}
+\label{subsec:grounding}
+
+The planner sends the model a system prompt and the instruction. The prompt
+is generated from the skill catalogue, so that the model is told exactly the
+skills, parameters, types and ranges that the validator will accept, together
+with the limits of the room, the order in which skills depend on each other,
+and what the aircraft cannot do. Takeoff and landing are not skills: as
+any flight must start with a taekoff and end with a landing.
+
+The model replies with one \ac{JSON} object: a sentence stating what it
+understood, a list of steps, and a field that states what cannot be done. A
+request that cannot be carried out completely must be refused; partial plans
+are not accepted, because a plan that silently omits half of an instruction
+is harder to notice than a refusal.
+
+\subsection{Plan Validation}
+\label{subsec:plan-validation}
+
+The reply is parsed and every step is checked: the skill must exist, every
+parameter must be one the skill has, required parameters must be present,
+and types, ranges and enumerations must hold. Further checks go beyond the
+schemas: the height limit of the room, a maximum number of steps, the total
+distance moved by a plan, an estimated duration that must fit one battery,
+and, the order of the skills. The model is given two chances to fail and 
+each fails gives the model with number of reasons why it failed; after that there is no plan and no flight. A
+valid plan is printed and flown only after the operator confirms.
+
+\subsection{Skills and Executor}
+\label{subsec:execution}
+
+A skill is a small, self-contained behavior, such as ``turn by an angle'' or
+``search for a person''. Each skill declares which parameters it accepts and
+only valid parameters can be passed to to start. While it runs, it is called ten
+times per second with the current state of the aircraft, and each time it
+either tells the aircraft where to go next or reports that it has finished.
+
+The executor runs the skills of a plan one after another. It also passes on
+what one skill found to the next: if a search finds a person, the next skill
+follows that same person and no one else. If a step fails, the plan stops
+there. Whether the plan succeeds or fails, the executor always ends the
+flight by landing the aircraft.
+
+\paragraph{Facing an object.} To turn toward an object, the aircraft uses
+\emph{look, turn, look again}. It first measures the direction of the object
+while hovering still, then turns by that angle, and then looks again. This
+is needed because the aircraft's own sense of its heading can be off by
+several degrees, so a single turn is not enough. Small errors that remain
+are fixed by gently adjusting the heading the aircraft holds, rather than
+by another full turn. This way the next look can happen within about a
+second, instead of waiting for the aircraft to settle after a turn.
+
+\paragraph{Approaching an object.} The aircraft approaches an object in short
+straight steps toward it, and measures the distance again before every step.
+Approach also keeps the object straight ahead by making
+small turns based on where the camera sees it. This is the simplest form of
+visual servoing (\Cref{sec:perception-sota}). Each correction is calculated
+from the heading the aircraft had at the moment the picture was taken. If the 
+object moves very fast or the aircraft drifts dramatically and 
+leaves the allowed area, the approach ends.
+
+\subsection{Safety Arbiter}
+\label{subsec:safety-layer}
+
+The safety arbiter is a fixed set of safety rules that sits between the
+skills and the aircraft. The skills decide where the aircraft should go next,
+but they never send these commands (setpoints) to the autopilot directly.
+Every setpoint first passes through the arbiter, which checks it and only
+then sends it on.
+
+The arbiter applies the following rules to every setpoint:
+\begin{itemize}
+  \item it keeps the height within the allowed range;
+  \item it limits how far the aircraft may move from the point where the
+    flight began;
+  \item it limits how large a single step can be and how fast the aircraft
+    may turn;
+  \item it blocks all setpoints when the aircraft's state is out of date or
+    the motors are not armed.
+\end{itemize}
+If a setpoint is only slightly outside these limits, the arbiter trims it
+to the nearest allowed value. If it is far outside, the arbiter rejects it
+completely.
+
+The arbiter also watches the aircraft itself, regardless of what was
+commanded. If the aircraft stays above the height limit, leaves the allowed
+area (the fence), or moves away from the path it was told to fly, the
+arbiter stops the current skill and lands the aircraft.
+
+The arbiter is deliberately kept simple. Its rules are fixed in code, not
+learned, and a plan cannot change them.It holds no matter what the skills 
+or the language model above it do. This is like low-level safety checks but 
+higher the the arudpilot failsafes.
+
+\subsection{Seeing the Environment}
+\label{subsec:perception-design}
+
+On the ground station, a separate part of the program (the detector thread)
+watches the FPV video feed from the aircraft all the time. In every picture it looks
+for the kinds of objects the plan needs, for example people or chairs, and
+follows each object from one picture to the next. For every object, it
+works out two things: in which direction the object lies (its bearing), and
+how far away it is (its range). For this it uses the calibrated camera model
+and the angle at which the camera is mounted on the aircraft.
+
+The detector is started on the ground before takeoff and runs until after
+the landing, even if the plan needs no object; a plan that only hovers,
+climbs or turns simply does not use its results. If the detector cannot
+start, the aircraft does not take off.
+
+There are two ways to estimate the range, and the detector notes which one
+it used and how uncertain the result is:
+\begin{itemize}
+  \item \textbf{From the height of the object.} If the object stands on the
+    floor and its height is known, the angle at which the camera sees its
+    top gives the distance (\Cref{eq:head-range}). This is the more reliable
+    method.
+  \item \textbf{From the size of the object.} Otherwise, the range is
+    estimated from how large the object appears in the picture, assuming a
+    typical size for that kind of object.
+\end{itemize}
+Each skill states which kind of range it is willing to use. The approach,
+for example, only accepts the first, more reliable kind. A skill never stops and waits for the
+detector, so the aircraft is never left without commands while a picture is
+being processed.
+
+\section{Layered Safety Concept}
+\label{sec:safety-concept}
+
+No single layer is trusted. \Cref{tab:safety-layers} lists the layers in the
+order in which a faulty instruction or a faulty state would meet them.
+
+\begin{table}[htbp]
+  \centering
+  \small
+  \caption[Layers of the safety concept]%
+          {Layers of the safety concept and what each one stops.}
+  \label{tab:safety-layers}
+  \begin{tabularx}{\textwidth}{@{}l>{\raggedright\arraybackslash}X>{\raggedright\arraybackslash}X@{}}
+    \toprule
+    Layer & Stops & When \\
+    \midrule
+    Plan validation & unknown skills, parameters out of range, skills in an order that cannot work, plans too long, partial plans & on the ground \\
+    Operator confirmation & a valid plan that is not what was meant & on the ground \\
+    Start-up checks & missing camera, calibration that does not fit the capture, unreachable model & on the ground \\
+    Skill preconditions and guards & a skill started in a state it cannot handle; a target that has left the field the skill can act on & in flight \\
+    Arbiter, setpoints & setpoints outside the envelope; nonsense setpoints & in flight, every tick \\
+    Arbiter, aircraft & an aircraft above the height limit, outside the fence or off its commanded path, whatever was commanded & in flight, every tick \\
+    Autopilot failsafe & loss of the radio link & in flight \\
+    Pilot & everything else & always \\
+    \bottomrule
+  \end{tabularx}
+\end{table}
+
+\section{Design Alternatives Considered}
+\label{sec:alternatives}
+
+\paragraph{The model in the loop.} Another option would be to ask the model
+for the next action again and again during the flight, based on what the
+aircraft currently sees. This would let the drone change its plan as it
+goes. It was rejected for three reasons. First, the local models are slow:
+with reasoning, \texttt{qwen3:8b} took 5.5 to 49\,s to produce a plan and
+\texttt{gpt-oss:20b} 3.0 to 13.2\,s (\Cref{subsec:e2e-planning}). The aircraft would have
+to hover during every such pause, while its battery lasts only a few
+minutes. Second, every extra call to the model is another chance for it to
+give a wrong answer, and this time the answer would arrive while the
+aircraft is in the air. Third, Baig et al.\ \cite{baig2026llmdecision}
+tested models that choose every action, and their models mostly failed at
+knowing when to stop a movement. In this thesis, a skill ends a movement by
+itself, so this kind of failure cannot happen. Changing the plan between
+steps remains future work.
+
+\paragraph{The model writes code.} Code generation is the most expressive
+interface and the hardest to audit. For flying object it is very importat to
+ validate veforehand and skills can be checked but code cannot and so this
+  alternative was rejected.
+
+\paragraph{Correcting the plan instead of rejecting it.} A missing
+\skill{face\_target} could be inserted by the validator. It is rejected and
+returned to the model instead, so that the plan the operator confirms is the
+plan the model produced, and so that every correction is visible in the log
+as a repair.
+
+\paragraph{An altitude correction loop on the ground station.} During testing
+an error of altitude was found and to fix it a slow loop
+that fix the height until the rangefinder agreed was tested. But this 
+made the aircraft drift by up to 1.15\,m. It was removed; the height limit
+stays an abort in the arbiter, and the cause of the climb was found in the
+autopilot's own log instead. So insted of applying control loop the proplem of 
+the aircraft was addressed and removed. (\Cref{subsec:res-altitude}).
+
+\paragraph{An approach that never turns.} In the original design, the
+aircraft kept the same heading during the whole approach. This seemed
+safer, because every commanded turn makes this aircraft lose several degrees
+of heading accuracy. In practice, however, the aircraft slowly drifted
+sideways, and even a small drift was enough for the object to slide out of
+the picture and be lost by the tracker. Small heading corrections based on
+the camera picture were therefore added (\Cref{subsec:execution}).
+
+\paragraph{Inference on board.} Not possible on this airframe
+(\Cref{sec:no-companion}). A companion computer on a larger airframe would
+remove the dependence on the radio link for perception but not for planning,
+which happens before takeoff.
+
+\paragraph{The autopilot's fence as the height limit.} The autopilot has its
+own altitude fence. It proved unusable in the default configuration on an
+aircraft without a home position (\Cref{sec:challenges}), and it is judged
+on an altitude estimate that reads low. The height limit was therefore
+implemented in the arbiter, using the rangefinder.
+
+\section{Summary}
+\label{sec:design-summary}
+
+The design confines the language model to one step that happens on the
+ground and produces a checked, confirmed list of skill calls. Everything
+that runs in flight is deterministic and bounded by an arbiter that does not
+depend on the planner. The skills are shaped by what the aircraft knows
+badly. The next chapter describes the implementation.

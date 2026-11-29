@@ -16,3 +16,80 @@ env/
 # macOS Finder metadata
 .DS_Store
 **/.DS_Store
+
+
+############################################
+# LaTeX output in Documents/ (generated, rebuild with make/latexmk)
+############################################
+Documents/main.pdf
+Documents/AI_Drones.pdf
+Documents/de.ilg
+Documents/de.ind
+# figures/*.pdf are real source images and stay tracked
+
+############################################
+# Allgemein
+############################################
+.DS_Store
+Thumbs.db
+*.swp
+*.swo
+*~
+.idea/
+.vscode/
+*.code-workspace
+
+############################################
+# LaTeX (Handbuch, Doku)
+############################################
+*.aux
+*.bbl
+*.bcf
+*.blg
+*.fdb_latexmk
+*.fls
+*.idx
+*.ilg
+*.ind
+*.log
+*.out
+*.run.xml
+*.synctex.gz
+*.toc
+*.lof
+*.lot
+*.deutschestoc
+*.lol
+*.nav
+*.snm
+*.xdv
+*.dvi
+*.glo
+*.gls
+*.glg
+*.ist
+*.acn
+*.acr
+*.alg
+*-blx.bib
+*.synctex(busy)
+tf@*.tex
+
+############################################
+# Logs & Runtime-Daten
+############################################
+logs/
+*.log
+*.csv
+*.tmp
+
+############################################
+# Secrets / Credentials
+############################################
+*.key
+*.pem
+*.crt
+secrets/
+credentials/
+.env.local
+.env.production

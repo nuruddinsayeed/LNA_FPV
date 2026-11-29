@@ -1,0 +1,757 @@
+
+\chapter{Implementation}
+\label{ch:implementation}
+
+This chapter describes how the design from \Cref{ch:design} was
+implemented. At the core of the implementation are the two prototype
+aircraft that were built (\Cref{sec:platform}), a local \ac{LLM} served by
+Ollama, and the Python package \texttt{drone\_agent}, which runs on the
+ground station. The implementation and the design evolved together, as the
+design alternatives in \Cref{sec:alternatives} show.
+
+\section{Hardware and Software Platform}
+\label{sec:platform}
+
+Both aircraft used in this work were built with typical FPV components available. 
+Frame, motors, flight controller, receiver,
+video system and sensors were chosen, assembled and wired, the flight
+controller was flashed with ArduPilot, and the autopilot was configured and
+tuned to be able to fly indoor. This section describes the two airframes
+(\Cref{subsec:airframes}), why ArduPilot was chosen
+(\Cref{subsec:flight-stack}), how vibration was treated in the build
+(\Cref{subsec:build-vibration}) and how the gyro filters were tuned
+(\Cref{subsec:notch}). \Cref{tab:platform} lists the ground station and the
+software.
+
+\begin{table}[htbp]
+  \centering
+  \small
+  \caption[Ground station and software]%
+          {Ground station, radio link and software of the prototype.}
+  \label{tab:platform}
+  \begin{tabularx}{\textwidth}{@{}l>{\raggedright\arraybackslash}X@{}}
+    \toprule
+    Component & Specification \\
+    \midrule
+    Radio link           & ExpressLRS in MAVLink mode: a bidirectional link for RC and telemetry \\
+    Video path           & analog \ac{FPV} video, received by goggles and digitized by a capture card and shared with the ground station \\
+    Ground station       & Apple Mac mini, M4 Pro, 24\,GB, Python 3.14 \\
+    Flight interface     & \texttt{pymavlink}, direct \ac{MAVLINK}, no middleware \\
+    Detector             & YOLOE, \texttt{yoloe-11s-seg}\\
+    Language models      & \texttt{qwen3:8b} (series K) and \texttt{gpt-oss:20b} (series L and M), served by Ollama on the ground station, reasoning on \\
+    Test room            & two different room was used with a ceiling about 2.50\,m and different floor texture \\
+    \bottomrule
+  \end{tabularx}
+\end{table}
+
+\subsection{Two Airframes}
+\label{subsec:airframes}
+
+Two cinewhoops were built (\Cref{fig:airframes}, \Cref{tab:airframes}).
+Both fly ArduPilot without satellite positioning on a downward optical flow
+sensor and rangefinder, both have an analog \ac{FPV} camera and an \ac{ELRS}
+receiver in MAVLink mode, and neither carries a computer besides its flight
+controller (\Cref{sec:no-companion}).
+
+Every flight reported in this thesis was made with the 2.2-inch aircraft.
+Underneath it carries a MicoAir MTF-02P, which combines an optical flow
+sensor with a \ac{ToF} rangefinder of 6\,m range \cite{micoair2026mtf02p}.
+ The sensor talks \ac{MAVLINK} to the
+autopilot over a serial port. The camera looks forward and is tilted upward by
+12.84\dg{} (\Cref{subsec:res-calibration}).
+
+The 3.5-inch aircraft carries a MicoAir MTF-01P underneath, which
+combines a PMW3901 optical flow sensor with a field of view of 42\dg{} and a
+\ac{ToF} rangefinder of 12\,m nominal range with a beam of 1.5\dg{}
+\cite{micoair2026mtf01p}. It weighs 8\,g \cite{rotorama2026mtf01p} and is
+connected over \ac{MAVLINK} in the configuration that ArduPilot documents
+\cite{ardupilot2026mtf01}. In addition, a MicoAir MT-15 faces forward: a single-beam \ac{ToF}
+rangefinder for 0.05 to 15\,m with a beam of 1 to 2\dg{}, weighing 5\,g
+\cite{micoair2026sensors,rotorama2026mt15}. Aligned with the camera, it
+would measure the distance to whatever lies at the centre of the picture, which
+is where the approach aims the target (\Cref{sec:future-work}). It is a
+pencil beam, not an obstacle sensor: anything beside the beam is invisible
+to it. This aircraft was mainly used to test the forward rangefinder and the
+ approach skill, and improve the ground station software, but all the results reported in 
+ this thesis were obtained with the 2.2-inch aircraft.
+(\Cref{sec:limitations}).
+
+\begin{figure}[htbp]
+  \centering
+  \begin{subfigure}[t]{\textwidth}
+    \centering
+    \includegraphics[width=\linewidth]{figures/airframe_22in.png}
+    \caption{2.2-inch cinewhoop, seen from above, with its main parts
+      labeled; flown in all reported flights.}
+    \label{fig:airframe-22}
+  \end{subfigure}
+
+  \vspace{4mm}
+  \begin{subfigure}[t]{\textwidth}
+    \centering
+    \includegraphics[width=\linewidth]{figures/airframe_35in.png}
+    \caption{3.5-inch cinewhoop, seen from above, with its main parts
+      labeled, including the forward MT-15 rangefinder; used during
+      development only.}
+    \label{fig:airframe-35}
+  \end{subfigure}
+  \caption[The two aircraft built for this work]%
+          {The two aircraft built for this work. Neither carries a computer
+           besides its flight controller.}
+  \label{fig:airframes}
+\end{figure}
+
+\begin{table}[htbp]
+  \centering
+  \small
+  \caption[Configuration of the two aircraft]%
+          {Configuration of the two aircraft.}
+  \label{tab:airframes}
+  \begin{tabularx}{\textwidth}{@{}>{\raggedright\arraybackslash}p{3.0cm}>{\raggedright\arraybackslash}X>{\raggedright\arraybackslash}X@{}}
+    \toprule
+    & 2.2-inch cinewhoop & 3.5-inch cinewhoop \\
+    \midrule
+    Frame, propellers     & Betafpv Pavo20 Pro II; 2.2-inch, ducted & SpeedyBee Bee35 3.5” CineWhoop ; 3.5-inch, ducted \\
+    Flight controller     & Flywoo F745 \cite{ardupilot2026flywoo} & MicoAir743-AIO-35A \\
+    Firmware              & ArduCopter 4.7 & ArduCopter 4.7 \\
+    Battery               & GN3 LiPo, 3S, 450\,mAh, 30\,A & RACEpow Lithium ion, 4s, 4000\,mAh \\
+    Take-off mass         & 185\,g, with battery & 639\,g, with battery \\
+    Downward sensing      & MTF-02P: optical flow and rangefinder & MTF-01P: optical flow and rangefinder \\
+    Forward sensing       & none & MT-15 rangefinder \\
+    Compass               & external, in the GPS module & external, in the GPS module \\
+    Camera                & analog; \acs{HFOV} 108.4\dg{} as calibrated; tilted up 12.84\dg{} & analog; \acs{HFOV} 89.3\dg{} as calibrated; tilted up 16.05\dg{} \\
+    Video transmitter     & analog - speedybee Tx800 & analog - speedybee Tx800 \\
+    Receiver              & \acs{ELRS}, RadioMaster RP1 V2 ExpressLRS 2.4ghz & \acs{ELRS}, RadioMaster RP1 V2 ExpressLRS 2.4ghz \\
+    Companion computer    & none & none \\
+    \bottomrule
+  \end{tabularx}
+\end{table}
+
+\subsection{Choice of Flight Stack}
+\label{subsec:flight-stack}
+
+There are several open-source firmwares for \ac{FPV} aircraft,
+ and the choice of one for this work was guided by four requirements:
+
+\begin{itemize}[leftmargin=*]
+  \item Indoor position estimantion should be possible, which means without \ac{GNSS};
+  \item There must be an option to retieve the telemetry of the drone and send commands to the drone from a ground station;
+  \item support for the small all-in-one flight controllers that fit a
+        cinewhoop;
+  \item an on-board log detailed enough to explain afterwards why the
+        aircraft did what it did.
+\end{itemize}
+
+ArduPilot meets all four. Its third-generation \ac{EKF} can take the
+horizontal velocity from optical flow and the height from a rangefinder
+\cite{ardupilot2026ekfsources}, and thus it solve the indoor position estimation problem. 
+In \texttt{GUIDED} mode
+the autopilot accepts position, velocity and attitude targets over
+\ac{MAVLINK}, sent by a ground station or a companion computer
+\cite{ardupilot2026guidedcmds}. It runs on many \ac{FPV} flight controllers, which are mostly cheap and
+among them Flywoo's F745 boards \cite{ardupilot2026flywoo}. Besids that its on-board
+ log can usefull enoug to debug the aircraft's behaviour after a flight.
+\cite{ardupilot2026vibration,ardupilot2026rawimu}; \Cref{ch:evaluation}
+explains the climb and the sideways slide from exactly these records.
+ArduPilot also documents \ac{ELRS} in MAVLink mode as a single link for the
+pilot's RC and for telemetry \cite{ardupilot2026elrs}, the link this
+thesis is built on, and it is open source \cite{ardupilot2026copter}.
+
+Betaflight and INAV each fall short on at least one of these requirements.
+Betaflight, a widespread firmware for \ac{FPV} aircraft, is built for FPV racing and manual flight;
+ the altitude and position hold it introduced with release
+2025.12 but is not comparable to other solutions. INAV, which
+shares its origin with Betaflight, adds navigation---position and altitude
+hold, return to home and waypoint missions \cite{inav2026}---but still struggles
+ when it comes to autonomous flight. PX4
+\cite{meier2015px4} would have met the four needs in principle; its
+hardware support centres on flight controllers of the Pixhawk standard, with
+a smaller set of manufacturer-supported \ac{FPV} boards
+\cite{px4docs2026fc}. The deciding reasons were therefore practical:
+ArduPilot supports the small F7 board and fulfils the four requirements.
+(\Cref{sec:no-companion}).
+
+\subsection{Build and Vibration}
+\label{subsec:build-vibration}
+
+Testing the system needed an \ac{FPV} drone that can fly indoors, and
+several points had to be considered when building it. The aircraft was used
+for a large number of test flights while the system was still being
+developed, so crashes could not be avoided. A small drone with propeller
+guards was therefore chosen: it survives crashes and does not put anyone
+nearby at risk.
+
+Vibration was the second concern. The optical flow sensor is a key part of
+the position estimate, and when the drone vibrates, the sensor shakes with
+it and its readings become unreliable. This drone therefore needs much lower
+vibration than a typical \ac{FPV} drone, which a pilot can still fly
+comfortably by hand even when it vibrates.
+
+For this reason, the drone was built without any loose wires, which would
+make the vibration worse. The optical flow and rangefinder module is mounted
+on rubber dampers to reduce the vibration that reaches it. In addition, the
+drone was tuned with its PID controller and a harmonic notch filter, as
+described in \Cref{subsec:notch}.
+
+The result was checked with the autopilot's own vibration level, the
+standard deviation of the accelerometer signal in m/s\textsuperscript{2}.
+ArduPilot considers values below 30 normally acceptable, and it also counts
+the accelerometer samples that were clipped \cite{ardupilot2026vibration}.
+On the 2.2-inch aircraft, the vertical level was 3.7 on the floor with the
+motors running and 9.0 in hover (\Cref{fig:results-vertical}), far below
+that threshold.
+
+\subsection{Gyro Filtering and the Harmonic Notch}
+\label{subsec:notch}
+
+The propellers of the prototype turn at tens of thousands of revolutions
+per minute, and this creates noise. With every turn, each propeller pushes
+air downward, and part of that air hits the arms and the body of the frame.
+This makes the frame vibrate, and the vibration travels to the gyro on the
+flight controller. Because this vibration is tied to the motor speed, it
+can be filtered out. ArduPilot does this with a harmonic notch filter: a
+set of narrow filters at the motor frequency and its multiples (harmonics),
+whose centre moves with the motor speed \cite{ardupilot2026notch}. On both
+aircraft the motor speed is taken from the \acp{ESC}, which report it over
+bidirectional DShot \cite{ardupilot2026escnotch}. With the motor noise
+removed, the controllers react to the real movement of the aircraft rather
+than to its vibration.
+
+\begin{table}[htbp]
+  \centering
+  \small
+  \caption[Harmonic notch configuration of the two aircraft]%
+          {Harmonic notch configuration and measured noise of the two
+           aircraft.}
+  \label{tab:notch}
+  \begin{tabularx}{\textwidth}{@{}>{\raggedright\arraybackslash}p{5.2cm}>{\raggedright\arraybackslash}X>{\raggedright\arraybackslash}X@{}}
+    \toprule
+    & 2.2-inch & 3.5-inch \\
+    \midrule
+    \texttt{INS\_HNTCH\_MODE}, source of the centre frequency & 3, \acs{ESC} telemetry & 3, \acs{ESC} telemetry \\
+    \texttt{INS\_HNTCH\_FREQ} (Hz), \texttt{INS\_HNTCH\_REF}  & 200, 1 & 180, 1 \\
+    \texttt{INS\_HNTCH\_BW} (Hz), \texttt{INS\_HNTCH\_ATT} (dB) & 55, 40 & 15, 40 \\
+    \texttt{INS\_HNTCH\_HMNCS}, harmonics                     & 3: fundamental and second harmonic & 1: fundamental only \\
+    \texttt{INS\_HNTCH\_OPTS}, options                        & 6: one notch per motor, updated at loop rate & 14: one notch per motor, updated at loop rate, on all \acsp{IMU} \\
+    \texttt{INS\_GYRO\_FILTER}, gyro low-pass (Hz)            & 162 & 101 \\
+    \texttt{MOT\_PWM\_TYPE}, \texttt{SERVO\_BLH\_BDMASK}       & 5 (DShot300), 15 (bidirectional on all four motors) & 5 (DShot300), 15 (bidirectional on all four motors) \\
+    Rate controller roll and pitch: P, I, D                   & 0.11, 0.11, 0.0009 & 0.135, 0.135, 0.0036 \\
+    Motor speed in hover                                      & about 24\,000\,rpm & \TODO{value} \\
+    Notch centres in hover, one per motor                     & 395--434\,Hz & \TODO{value} \\
+    Vertical vibration level, floor with motors running / hover & 3.7 / 9.0 & \TODO{values} \\
+    \bottomrule
+  \end{tabularx}
+\end{table}
+
+The notch was set up in four steps:
+
+\begin{enumerate}[leftmargin=*]
+  \item A hover flight with the gyro signal logged before filtering, with
+        the \ac{IMU} batch sampler \cite{ardupilot2026batch}.
+  \item The log was loaded into ArduPilot's Filter Review tool
+        \cite{ardupilot2026webtools}, which shows the spectrum of the gyro
+        signal, makes the motor peak and its harmonics visible, and
+        estimates the spectrum after a candidate filter setting without
+        another flight.
+  \item The notch was configured: the source of its centre frequency, the
+        reference frequency, the bandwidth, the attenuation and the
+        harmonics (\Cref{tab:notch}).
+  \item A second flight confirmed the filtered spectrum
+        (\Cref{fig:notch}), and the rate controllers were tuned on top of
+        it.
+\end{enumerate}
+
+\begin{figure}[htbp]
+  \centering
+  \begin{subfigure}{\textwidth}
+    \centering
+    \includegraphics[width=\linewidth]{figures/notch_22in_spectrum.png}
+    \caption{Gyro spectrum on the three axes before (pre-filter) and after
+      (post-filter) filtering; horizontal axis: frequency in Hz. Grey bands: the notches at the motor
+      frequency and its second harmonic.}
+    \label{fig:notch-spectrum}
+  \end{subfigure}
+
+  \vspace{4mm}
+  \begin{subfigure}{\textwidth}
+    \centering
+    \includegraphics[width=\linewidth]{figures/notch_22in_spectrogram.png}
+    \caption{Spectrogram of the gyro signal over the flight \emph{before}
+      filtering, with the notch centres that follow the motor speed reported
+      by the \acsp{ESC}: fundamental (orange) and second harmonic (green),
+      one line per motor.}
+    \label{fig:notch-spectrogram}
+  \end{subfigure}
+
+  \vspace{4mm}
+  \begin{subfigure}{\textwidth}
+    \centering
+    \includegraphics[width=\linewidth]{figures/notch_22in_spectrogram_post.png}
+    \caption{The same flight \emph{after} filtering: the bands of motor
+      noise along the notch centres are gone.}
+    \label{fig:notch-spectrogram-post}
+  \end{subfigure}
+  \caption[Gyro spectrum before and after the harmonic notch]%
+          {Harmonic notch filtering on the 2.2-inch aircraft in flight, as
+           shown by ArduPilot's Filter Review tool
+           \cite{ardupilot2026webtools}. The motor noise peaks near 420\,Hz
+           and again near 840\,Hz. After filtering, both peaks lie below
+           $-85$\,dB on all three axes, a reduction of about 65\,dB at the
+           motor frequency and about 40\,dB at its second harmonic.}
+  \label{fig:notch}
+\end{figure}
+
+On the 2.2-inch aircraft, the motors turn at about 24\,000 revolutions per
+minute in hover, which puts the fundamental of the motor noise near
+400\,Hz. With the settings above, the notch follows each motor separately,
+with centre frequencies between 395 and 434\,Hz during the hover
+(\Cref{fig:notch-spectrogram}).
+
+
+\FloatBarrier
+\section{Software Structure}
+\label{sec:software-structure}
+
+In version 0.40.0 the package has about 10\,100 lines, the flight command
+700, and the tools and tests 10\,200. \Cref{tab:modules} lists the
+modules.
+
+\begin{table}[htbp]
+  \centering
+  \small
+  \caption[Modules of the implementation]%
+          {Modules of \texttt{drone\_agent} 0.40.0.}
+  \label{tab:modules}
+  \begin{tabularx}{\textwidth}{@{}l>{\raggedright\arraybackslash}X@{}}
+    \toprule
+    Module & What it does \\
+    \midrule
+    \texttt{planner}              & Sends the instruction to the language model, reads its answer and checks that the plan is valid, including the order of the skills. \\
+    \texttt{skills}               & Contains all the skills the aircraft can perform (\Cref{tab:skills}) \\
+    \texttt{executor}             & Takes off, runs the skills of the plan one after another and lands the aircraft at the end. \\
+    \texttt{safety.arbiter}       & Checks every command before it is sent, stops unsafe ones and lands the aircraft if it violates an safety constraint. \\
+    \texttt{safety.landing}       & Lands the aircraft, detects when it has touched down and records the descent. \\
+    \texttt{interfaces.vehicle}   & Talks to the autopilot over \ac{MAVLINK}: reads its messages and sends commands. \\
+    \texttt{interfaces.replay}    & Plays back a recorded flight as if it came from a real aircraft. \\
+    \texttt{world}                & Keeps the current state of the aircraft, such as its height, and checks that the rangefinder readings make sense. \\
+    \texttt{perception}           & Finds objects in the video, follows them from picture to picture and works out their direction and distance. \\
+    \texttt{grade}, \texttt{outcome} & Scores the plans of the model and sorts the results of each flight into categories. \\
+    \texttt{recording}            & Writes the log of each flight. \\
+    \midrule
+    \texttt{run\_mission.py}      & Starts a flight. \\
+    \texttt{tools/plan\_mission}  & Runs the planner on the ground, without flying, to test and score its plans. \\
+    \texttt{tools/mission\_eval}  & Scores complete flights from their logs. \\
+    \texttt{tools/watch\_perception} & Tests the detector on the ground: its distances against a tape measure and the delay of the video. \\
+    \texttt{tools/calibrate\_camera} & Calibrates the camera lens and measures the angle at which the camera is mounted. \\
+    \texttt{tools/bin\_vertical}  & Reads the autopilot's own log to check the accelerometer and the flow sensor while the aircraft stands still. \\
+    \texttt{tools/check\_params}  & Checks the ArduPilot parameters for mistakes. \\
+    \texttt{tools/analyze\_flight}, \texttt{replay\_flight} & Analyze a recorded flight and play it back. \\
+    \texttt{tools/offline\_check} & Runs 304 automatic tests that need no aircraft, including simulated approaches. \\
+    \bottomrule
+  \end{tabularx}
+\end{table}
+
+\section{Vehicle Interface and Radio Link}
+\label{sec:vehicle-interface}
+
+The ground station and the aircraft communicate over \ac{MAVLINK}
+\cite{mavlink2024}, a lightweight protocol for telemetry and commands. On
+this aircraft, the \ac{MAVLINK} messages travel over the \ac{ELRS} radio
+link (\Cref{subsec:radio-link}). This link carries much less data than a
+wired connection to a companion computer, but it works over a much longer
+distance.
+
+\section{Skills}
+\label{sec:skills}
+
+The prototype has seven skills, listed in \Cref{tab:skills}. Each skill
+describes the parameters it accepts in a schema, a short formal description
+of each parameter, its type and its allowed range. it is shown to the 
+language model so that it knows how to
+call the skill, the plan validator uses it to check the model's plan, and
+the command line uses it to accept a skill typed in by hand.
+\Cref{lst:skill-schema} shows the schema of the search skill as an example.
+
+\begin{table}[htbp]
+  \centering
+  \small
+  \caption[Skills available to the planner]%
+          {Skills available to the planner in version 0.40.0.}
+  \label{tab:skills}
+  \begin{tabularx}{\textwidth}{@{}l>{\raggedright\arraybackslash}X>{\raggedright\arraybackslash}X@{}}
+    \toprule
+    Skill & Behavior & Parameters \\
+    \midrule
+    \skill{hover} & keep the aircraft in position holding its attitude and heading & \skill{duration\_s} (0.5--120), \skill{settle\_s} \\
+    \skill{rotate\_search} & turn the aircraft keeping its altitude fixed and search for specific objects & \skill{total\_deg} (10--1080), \skill{rate\_dps} (5--45), \skill{direction}, \skill{leg\_deg} (15--180), \skill{target\_class} \\
+    \skill{climb\_to} & change height while holding position & \skill{altitude\_m} (0.3 to the room's limit), \skill{tolerance\_m}, \skill{timeout\_s} \\
+    \skill{face\_target} & turn the aircraft until the target is in the center of the camera;& \skill{target\_class}, \skill{tolerance\_deg} (2--20) \\
+    \skill{move} & a straight move relative to the nose, keeping heading and height & \skill{forward\_m}, \skill{right\_m} (each $-1$ to $1$) \\
+    \skill{measure\_range} & distance to the object by parallax; experimental (\Cref{subsec:res-range}) & \skill{target\_class}, \skill{baseline\_m} (0.3--1.0), \skill{direction} \\
+    \skill{approach} & close on the object to a requested distance, re-measuring before every move and keeping the object on the nose of the aircraft & \skill{target\_class}, \skill{standoff\_m} (1.0--4.0), \skill{tolerance\_m} \\
+    \bottomrule
+  \end{tabularx}
+\end{table}
+
+\begin{lstlisting}[language=Python,caption={[Parameter schema of the search skill]%
+Parameter schema of \texttt{rotate\_search}, shortened. The same schema is
+shown to the model and used to validate its plan.},label={lst:skill-schema}]
+schema = {
+  "type": "object",
+  "properties": {
+    "total_deg": {"type": "number", "minimum": 10, "maximum": 1080},
+    "rate_dps":  {"type": "number", "minimum": 5,  "maximum": 45},
+    "direction": {"type": "integer", "enum": [-1, 1]},
+    "leg_deg":   {"type": "number", "minimum": 15, "maximum": 180},
+    "target_class": {"type": "string",
+        "description": "one noun, e.g. person: stop turning as soon "
+                       "as the camera sees and tracks this object"},
+  },
+}
+\end{lstlisting}
+
+\paragraph{Search.} The search skill turns the aircraft in steps (legs) of
+45\dg{} and pauses after each one. Turning disturbs the position estimate,
+and the pause gives it time to settle and correct itself. If the
+plan names an object to look for, the search stops as soon as it sees such
+an object and the object passes the acceptance rule of
+\Cref{sec:perception-implementation}. It then passes this object on to the
+next skill. If no object is named, it completes the full turn. Because the
+search turns clockwise and stops soon after the object comes into view.
+
+\paragraph{Target lock.} This skill usually runs after a search. This skill locsks onto a object 
+and keeps it in view. If the tracker loses it and finds it again
+under a new number, the skill only accepts it if it appears near the
+direction where it was lost.
+
+\paragraph{Face.} \skill{face\_target} turns the aircraft until the target object is in center, 
+within 5\dg{} of the nose. It always measures the direction
+of the object while the aircraft is hovering still. How it corrects the
+heading depends on the distance of the object from the UAV's nose:
+\begin{itemize}
+  \item \textbf{More than 20\dg{} off:} the aircraft makes a real turn
+    (\texttt{CONDITION\_YAW}) and then waits 2\,s for it to settle. At most
+    four such turns are made.
+  \item \textbf{Less than 20\dg{} off:} the aircraft does not make a full
+    turn. Instead, the heading it is holding is shifted slightly (a nudge),
+    followed by only 0.8\,s of settling. At most six nudges are made.
+\end{itemize}
+If the object is still off after a nudge, the next nudge adds the same
+amount again, up to 6\dg. The reason is that the remaining error is drift,
+and drift continues at the same rate.
+(\Cref{subsec:res-approach}). If the object is not seen for 2.5\,s, the skill
+fails, and the plan stops there.
+
+\paragraph{Move.} \skill{move} flies up to 1\,m in a straight line. It does
+this in small steps of 0.25\,m, one every 1.2\,s, so that the aircraft
+cannot build up speed. A whole plan may move at most 2\,m.
+
+The optical flow sensor only sees how fast the floor moves past in the
+picture. To turn this into a speed in meters per second, the autopilot
+multiplies it by the height it believes the aircraft is flying at. On the prototype aircraft, 
+it believed height is too low: the rangefinder shows that the
+aircraft is really about 11\,\% higher (\Cref{subsec:res-altitude}). The
+autopilot therefore thinks it has moved less than it actually has, and a
+command to move 1\,m would really move the aircraft about 1.1\,m.
+\skill{move} corrects for this by making the command smaller by the same
+ratio (real height divided by believed height), so that the aircraft
+travels the distance that was asked for. To be safe, this ratio is only
+allowed to be between 0.9 and 1.6.
+
+\paragraph{Approach.} \skill{approach} flies toward an object until it is at
+the requested distance. It only trusts a distance measured from the angle
+to the top of the object (\Cref{eq:head-range}). It refuses a distance
+estimated from the object's size, and an object whose top is cut off at the
+edge of the picture.
+
+The approach works in steps (rungs). In each rung, the aircraft first holds
+still and measures the distance and direction of the object over several
+pictures. It then makes one \skill{move} toward the object. To be safe, it never aims closer
+than a minimum distance (the floor) plus the possible error of the
+measurement.
+If a measurement suggests that the aircraft is already too close, the next
+move goes backwards.
+
+The approach succeeds when the aircraft is within 0.25\,m of the requested
+distance. It stops early if:
+\begin{itemize}
+  \item the object leaves the area of $\pm30$\dg{} around the nose (the
+    cone);
+  \item the aircraft has flown its travel budget of 3\,m;
+  \item twelve rungs have been used; or
+  \item no usable distance can be measured.
+\end{itemize}
+
+In each rung, the approach also predicts where a still object should
+appear, based on how far the aircraft has moved, and logs the difference.
+
+\paragraph{Centring.} This skills comes handy if the aircraft drift because of bad sensor data.
+ At the start of every rung, if the object is more than
+5\dg{} off the nose, the aircraft turns its held heading toward it by up to
+10\dg, and the rung starts again. During every move, the heading is
+corrected toward the object twice per second, by 60\,\% of the measured
+angle and by at most 4\dg{} each time. Angles below 2\dg{} are ignored.
+
+This allow the heading to change by at most 8\dg{} per
+second. This is enough to follow the aircraft's own drift, but not a person who walks across
+the picture: a person walking at 0.6\,m/s at a distance of 2.5\,m moves by
+about 14\dg{} per second. Such a person leaves the cone and ends the
+approach, while a person who moves aside slowly is followed.
+
+\section{Safety Arbiter and Landing}
+\label{sec:validation-implementation}
+
+As the name suggest, the safty arbiter checks the safety of the aircraft.
+Every command that skills want to execute has to go through the arbiter.
+\Cref{tab:arbiter} lists what it does and the limits used in the flights of
+this thesis. These limits are set before the flight, and a plan cannot
+change them.
+
+\begin{table}[htbp]
+  \centering
+  \small
+  \caption[Actions of the safety arbiter]%
+          {What the safety arbiter does, when it does it, and the limits
+           used in the flights of this thesis. A tick is one cycle of the
+           control loop (0.1\,s), so ten ticks are one second.}
+  \label{tab:arbiter}
+  \begin{tabularx}{\textwidth}{@{}>{\raggedright\arraybackslash}p{2.6cm}>{\raggedright\arraybackslash}X>{\raggedright\arraybackslash}p{2.4cm}@{}}
+    \toprule
+    Rule & When it applies & Limit \\
+    \midrule
+    \multicolumn{3}{@{}l}{\emph{Trim the command to the limit and send it}} \\
+    Height        & the command asks for a height that is too low or too high & 0.30 to 1.20\,m \\
+    Distance from start & the command would take the aircraft too far from where it took off & 4.0\,m \\
+    Step size     & the command asks for a point too far from where the aircraft is now & 2.0\,m \\
+    Turn speed    & the command asks the aircraft to turn too fast & 45\dg/s \\
+    \midrule
+    \multicolumn{3}{@{}l}{\emph{Send nothing}} \\
+    Block         & the aircraft's state is out of date, the motors are not armed, or the operator pressed the emergency stop & state older than 0.8\,s \\
+    Reject        & the command is far outside the limits (more than twice) or is not a valid number & twice the limit \\
+    \midrule
+    \multicolumn{3}{@{}l}{\emph{Stop the skill and land}} \\
+    Repeated rejects & three commands in a row were rejected & 3 in a row \\
+    Too high      & the rangefinder shows the aircraft above the height limit for one second & 1.20\,m + 0.40\,m \\
+    Outside the fence & the aircraft is outside the allowed area for one second & 4.0\,m + 0.40\,m \\
+    Off the path  & the aircraft is too far from the path it was told to fly & 1.5\,m \\
+    \bottomrule
+  \end{tabularx}
+\end{table}
+
+The last three rows do not depend on what was commanded.
+After an abort, and at the end of every plan, the executor commands a landing
+and watches for touchdown using the rangefinder and the estimated vertical
+speed. The states seen during the descent are recorded as
+well, so that a tape measurement of where the aircraft landed can be compared
+with the log of the whole flight.
+
+\section{Perception}
+\label{sec:perception-implementation}
+
+The video reaches the ground station along a chain of four devices. The
+analog \ac{FPV} camera on the aircraft records the picture, and the video
+transmitter sends it by radio to the \ac{FPV} goggles. A capture card
+connected to the goggles then passes the video on to the ground station
+computer. There, the detector thread reads each frame with OpenCV and runs
+YOLOE \cite{wang2025yoloe} on it, looking for the kinds of objects it was
+told to find. YOLOE's tracker gives each object a number (an identifier)
+that stays the same from one frame to the next, so the skills can follow
+the same object over time.
+
+\paragraph{Calibration.} To estimate the distance from a camera picture,
+the camera has to be calibrated. This was done with a checkerboard, filmed
+through the complete video path (camera, transmitter, goggles and capture
+card), because each of these steps can scale or crop the picture. A small
+calibration tool was written for this. It tries two camera models, the
+usual pinhole model and the Kannala--Brandt model for wide-angle lenses
+\cite{kannala2006generic}, and picks one mainly by how straight the lines
+of the checkerboard are after correction, not only by the usual
+reprojection error. The result is stored relative to the picture size, and
+a flight will not start if the size of the captured picture does not match
+the calibration. Every flight log records which calibration was used.
+\Cref{fig:camera-calibration} shows the tool during a calibration.
+
+\begin{figure}[htbp]
+  \centering
+  \includegraphics[width=0.85\textwidth]{figures/camera_calibration.png}
+  \caption[Camera calibration with a checkerboard]%
+          {The calibration tool with a checkerboard, seen through the
+           complete analog video path. The colored markers are the corners
+           of the board that the tool has found, row by row; the counter at
+           the top left shows the third of 20 views.}
+  \label{fig:camera-calibration}
+\end{figure}
+
+\paragraph{Mounting tilt.} The calibration describes only the lens. The
+angle at which the camera is tilted on the aircraft has to be measured
+separately. For this, the aircraft is placed level in front of a wall. A
+line is drawn across the captured picture at the camera's horizon
+(\Cref{fig:camera-horizon}), and the
+point where this line meets the wall is found with a tape measure. The
+tilt then follows from the height $h$ of that point above the lens and the
+horizontal distance $d$ from the lens to the wall:
+\begin{equation}
+  \theta_\mathrm{tilt} \;=\; \arctan\frac{h}{d},
+  \label{eq:mount-tilt}
+\end{equation}
+where a positive $\theta_\mathrm{tilt}$ means that the camera points
+upward. If the corner between wall and floor is visible in the picture, its
+position can be used instead of measuring the distance $d$.
+
+\begin{figure}[htbp]
+  \centering
+  \includegraphics[width=0.75\textwidth]{figures/camera_horizon.png}
+  \caption[Measuring the mounting tilt of the camera]%
+          {The picture of the aircraft's camera, with the aircraft standing
+           level in front of a wall. The red line marks the camera's
+           horizon, and the short vertical mark its center. The point where
+           this line meets the wall is found with a tape measure and gives
+           the tilt with \Cref{eq:mount-tilt}.}
+  \label{fig:camera-horizon}
+\end{figure}
+
+\paragraph{Direction and distance.} With calibrated camera and known
+tilt, the program can tell for each detected object in which
+direction it lies and how far above or below the camera's horizon it
+appears. The aircraft's own pitch is included in this. The distance is then
+calculated with \Cref{eq:head-range} from three things: the top edge of the
+object's box in the picture, the object's real height (entered when the
+flight is started), and the camera's height above the floor from the
+rangefinder.
+
+Every distance also comes with an estimate of how far off it might be. This
+estimate adds up two things: how much the top edge of the box jumps around
+from frame to frame, and an extra 7\,\%, the error found when the same
+object was measured several times. Sometimes the box does not show the
+whole object, for example when part of it is hidden or cut off. In that
+case, the size of the box does not fit the calculated distance, and the
+measurement is thrown away. If the object does not stand on the floor or no
+tilt has been measured, the distance is estimated from the typical size of
+that kind of object instead, which is less accurate.
+
+\paragraph{Old pictures.} The skills only use a detection result if the
+picture it came from is less than 0.6\,s old. Older results are ignored,
+because the aircraft may have moved since then.
+
+\paragraph{Acceptance rule.} A single picture can contain a false
+detection, for example a shadow that looks like a person for one frame. The
+search therefore only stops on an object when all of these are true:
+\begin{itemize}
+  \item the tracker has given the object an identifier;
+  \item the object has been tracked for at least 0.5\,s and seen in at least
+    three frames;
+  \item the possible error of its distance is at most 0.6\,m.
+\end{itemize}
+
+\section{Planner}
+\label{sec:prompt-schema}
+
+The planner talks to the model through the chat interface that most local
+model servers share \cite{ollama2026openai}. Two models were used: \texttt{qwen3:8b} for series K, and
+\texttt{gpt-oss:20b} for the flights of series L and M.
+Reasoning can be switched off for the first with a flag; all its evaluation
+flights were planned with it on.
+\Cref{lst:plan-reply,lst:plan-reply-gptoss} show the reply format with real
+replies of both models.
+
+\begin{lstlisting}[caption={[Reply of the language model]%
+Reply of \texttt{qwen3:8b} to the instruction ``look for a person and get
+closer to them, but not nearer than two metres''},label={lst:plan-reply}]
+{"understood": "Search for a person, face them, then approach to 2 m.",
+ "steps": [
+   {"skill": "rotate_search", "params": {"target_class": "person"},
+    "why": "turn until a person is seen"},
+   {"skill": "face_target", "params": {"target_class": "person"},
+    "why": "align with the person"},
+   {"skill": "approach",
+    "params": {"target_class": "person", "standoff_m": 2},
+    "why": "close to 2 m"}],
+ "cannot_do": ""}
+\end{lstlisting}
+
+\begin{lstlisting}[float=tbp,caption={[Replies of the second language model]%
+Replies of \texttt{gpt-oss:20b} to the German approach instruction (top)
+and to ``is there anyone in the room?'' (bottom), as recorded in a test flight
+logs},
+label={lst:plan-reply-gptoss}]
+{"understood":
+   "Search for a person and approach until 2 m away.",
+ "steps":[
+   {"skill":"rotate_search",
+    "params":{"total_deg":360,"target_class":"person"},
+    "why":"turn until a person is seen"},
+   {"skill":"face_target",
+    "params":{"target_class":"person"},
+    "why":"face the person"},
+   {"skill":"approach",
+    "params":{"target_class":"person","standoff_m":2.0},
+    "why":"fly until 2 m away"}],
+ "cannot_do":""}
+
+{"understood":
+   "Determine if a person is present in the room",
+ "steps":[],
+ "cannot_do":
+   "The drone cannot answer a question; it can only perform flight steps."}
+\end{lstlisting}
+
+The system prompt contains, in this order: the role of the model; the
+statement that takeoff and landing are automatic; the skills with their
+parameters, generated from the schemas; the rules (step limit, duration
+limit, height limit, how far a plan may move, which skill must come before
+which, what the camera can look for, what the aircraft cannot do, refuse
+rather than plan a part); the reply format; and examples of a plan and a
+refusal.
+
+Validation follows \Cref{subsec:plan-validation}.
+The duration of a plan is estimated from measured figures: a turn costs its
+angle divided by its rate plus 2.75\,s per leg.
+
+\section{Recording, Replay and Offline Tests}
+\label{sec:recording-implementation}
+
+Every flight is recorded in a \ac{JSON} log file. The log is written in \ac{JSON},
+one record per line: one record at the start with the settings and the
+camera calibration, one record for every tick of the control loop, and
+records for events, skills and the plan.
+
+A recorded flight can be played back (replayed).
+The program then feeds the recorded aircraft states to the skills and the
+arbiter as if the aircraft were flying again, and checks what they would
+decide. This is used in two ways:
+\begin{itemize}
+  \item \textbf{As a test before each new version.} As the development improved and a newwer version
+   of the interface was needed to introduce, the logs from earlier flights is used to 
+   make sure the new code still behaves as expected.
+  \item \textbf{As an experiment.} A recorded flight can be replayed with
+    different settings, with faults added, or with worse detections, to see
+    what the program would have done.
+\end{itemize}
+
+Replay has one important limit, the
+recorded aircraft always moves exactly as it did in the real flight, no
+matter what the replayed code commands. Replay can therefore test changes
+to a \emph{decision}, such as where a check measures from. It cannot test
+changes to the \emph{movement}, such as turning toward the target: the
+recorded aircraft never turns, so the replayed skill sees the target drift
+exactly as it did in the flight. Changes like this are tested in a
+simulation instead.
+
+In addition, 304 automatic tests run without an aircraft, a camera or a
+language model. Several of them repeat failures that happened in real
+flights, so that the same mistake cannot come back unnoticed. The approach
+skill is tested in a simulated room: a person of known height stands at a
+known distance, the program calculates where that person would appear in
+the camera picture, and the distance is estimated with the same code as in
+flight.
+
+Real flights showed multiple time that the simulation was too optimistic, and it
+was made more realistic each time:
+\begin{itemize}
+  \item \textbf{Slow movement.} At the biginning he simulated aircraft
+    flew straight to every target and always completed each step. The real
+    aircraft only completed about three quarters of each step.
+  \item \textbf{Heading drift.} The direction the camera
+    actually points can slowly drift away from the heading that the aircraft
+    believes it has, at a set rate.
+\end{itemize}

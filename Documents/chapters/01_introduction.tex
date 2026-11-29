@@ -1,0 +1,143 @@
+% ======================================================================
+% Chapter 1 -- Introduction (Einleitung / Motivation)
+% ======================================================================
+\chapter{Introduction}
+\label{ch:introduction}
+
+This chapter introduces the research problem addressed by this thesis, presents the
+research questions, outlines the contributions, and provides the overview of the chapters.
+
+\section{Motivation}
+\label{sec:motivation}
+
+Small \ac{FPV} multirotors are cheap and robust, and they can fly through rooms,
+corridors and narrow gaps where larger platforms do not fit. Flying one, however,
+still takes either a trained pilot on the sticks or a mission planned in advance
+in a \ac{GCS}. A natural language interface could remove that barrier. The
+operator asks what they want, and the drone works out how to do it. Recent
+\acp{LLM} have made such interfaces practical for robots in general
+\cite{ahn2022saycan,vemprala2023chatgpt, nunes2025fluc}. On drones,
+they provide more than convenience. A drone that can understand a request, reason
+about its surroundings and act on its own can take on tasks that used to be too
+tedious or too specialised to automate, such as inspecting a building or
+searching a room.
+
+Many published systems rely on a large model hosted in the cloud
+\cite{vemprala2023chatgpt,chen2023typefly,liang2023code,huang2022inner}. For an
+aircraft this is a weak foundation: adding connectivity requirements to a flying sytem is always a risk,
+on top of that a remote seervice add a delay wich is not tolarable in drone control. Camera images of the drone
+and mission descriptions can be sensitive and may not be allowed to leave the site. In recent years, however open small LLM models have become
+quite capable of understanding and reasoning about natural language, and they can run on our daily personal computer.
+
+A language model is also the least predictable component you can attach to an
+aircraft. It is slow compared with a control loop, it can hallucinate commands,
+parameters or objects that do not exist, and it can give different answers to
+the same question. The practical question is therefore not only whether a
+local model can understand an instruction, but how it has to be embedded so
+that its mistakes never turn into flight behaviour, and so that it can be
+trusted inside a safety-critical system at all.
+
+Connecting a language model to an \ac{FPV} drone is more than a technical
+exercise. It could become a new way of controlling drones altogether. If the
+whole system runs on a ground computer, it can be used straight away with
+small and larger \ac{FPV} drones alike, without changing anything on the
+aircraft. Existing approaches that use an \ac{LLM} as a drone operator
+often take the opposite route: they need a companion computer and further
+components on board \cite{lim2025takingflight,ardupilot2026companion}, which
+add weight and complexity, and these matter most on the small
+drones that benefit from the approach the most. Language alone, however, is
+not enough. A drone flying through an unfamiliar room knows nothing about what
+is in it, and a user will ask for objects that no fixed list of classes could
+anticipate. Open-vocabulary detection closes this gap: YOLOE~\cite{wang2025yoloe}
+detects arbitrary objects described by a text prompt in real time. 
+This thesis addresses that gap by
+combining a local \ac{LLM} with real-time open-vocabulary perception into a
+natural language interface for an \ac{FPV} drone that requires no additional
+hardware or software on the drone itself.
+
+\section{Problem Statement}
+\label{sec:problem-statement}
+
+Existing natural language control approaches for \acp{UAV} either depend on
+cloud-hosted models, or are demonstrated in
+simulation \cite{nunes2025fluc,baig2026llmdecision} or put the model’s output close to the UAV or on platforms with satellite positioning. 
+There is little evidence for the combination that matters for a small indoor aircraft:
+
+\begin{itemize}[leftmargin=*]
+  \item an open-weight model small enough to run on the operator's own
+        computer,
+  \item an open flight stack (ArduPilot) on a sub-250\,g class airframe,
+  \item flight without \ac{GNSS}
+  \item a single analog \ac{FPV} camera as the only sensor that sees the
+        surroundings, and a single low-rate radio link that carries both the
+        pilot's sticks and all telemetry, and
+  \item measured behavior of the whole chain in real flights on real hardware, including the
+        cases in which it failed.
+\end{itemize}
+
+This thesis builds such a system and measures it.
+
+\section{Objectives and Research Questions}
+\label{sec:research-questions}
+
+The goal is a working natural language interface in which the language model
+is the planner. Every command that reaches the flight controller goes through a
+fixed, validated path, so the drone flies deterministically. The
+research questions changed as the work progressed. The original fourth
+question, which compared the interface with conventional control, was dropped
+because no user study was carried out. (see \Cref{sec:limitations}).
+
+\begin{enumerate}[label=\textbf{RQ\arabic*.},leftmargin=*]
+
+\item How can a locally running \ac{LLM} be integrated into the control 
+      architecture of aGPS-denied \ac{FPV} drone to translate
+       natural language instructions into flight actions without becoming part of any control loop?
+  \item How reliably and how quickly can a small local model turn instructions into
+      valid plans, and can it deny instructions that are impossible or unsafe to execute?
+  \item How can malformed, infeasible or unsafe model output be kept from
+        reaching the flight controller, and does the deterministic safety
+        layer hold in real flights?
+  \item What limits the end-to-end system in practice: the language model,
+        the perception chain, the state estimate, or the radio link?
+\end{enumerate}
+
+\section{Contributions}
+\label{sec:contributions}
+
+The contributions of this thesis are:
+
+\begin{itemize}[leftmargin=*]
+  \item A architecture which is divided into several layers.
+            The \ac{LLM} is queried only once, while the drone is still on the ground, 
+            to generate a short sequence of predefined skill calls. This sequence is 
+            then checked against predefined schemas, execution order and flight limits. 
+            The operator must approve the plan before the drone can be armed.
+        (\Cref{ch:design}).
+  \item A reference implementation, \texttt{drone\_agent}, of about
+            20\,000 lines of Python including its tools and 294 offline checks,
+            for ArduPilot over an ExpressLRS MAVLink link. Seven skills let a plan
+            hold, turn, change height, search for an object named in words, turn
+            toward it, move a short distance, and approach it to a requested
+        distance (\Cref{ch:implementation}).
+  \item Two cinewhoop drones were built specifically for this work using custom-selected
+            components. Both run ArduPilot, configured to fly without GNSS and tuned with a dynamic
+            harmonic notch filter. The system is designed so that no companion computer is needed
+            onboard. Instead, all higher-level processing takes place on the ground station, with
+            commands sent to the drone over the same radio link used for the pilot's control inputs. 
+            This approach keeps the aircraft lightweight and makes it possible to use a compact 
+            2.2-inch drone. (\Cref{sec:no-companion,sec:platform}).
+  \item A record-and-replay approach is used to capture enough data from each flight to reproduce and analyse the decision-making process offline. As development progressed, several versions of the system were built and tested. Before each new version was tested in flight, it was evaluated against data from previous flights to identify any unexpected changes. Replaying the evaluation flights across all 44 skill runs helped verify that each update behaved as intended, with differences limited to the changes introduced.
+  \item The system was evaluated through real indoor flights without GNSS. The evaluation included 23 flights based on eight instructions in both English and German, along with around 85 additional flights during development. Where relevant, distances between the drone and the person were measured manually using a measuring tape (Chapter 5). (\Cref{ch:evaluation}).
+  \item The tests also revealed some important findings about the drone itself, independent of the language model. Vibration affected the accelerometer and optical flow readings, causing them to report movement that the flight estimator could not detect. A distance estimate based on the camera angle gave good results when compared with tape measurements, while two other methods failed. These were parallax-based distance estimation and altitude control from the ground station.
+\end{itemize}
+
+\section{Scope and Delimitation}
+\label{sec:scope}
+
+The prototype controls one aircraft in a room. A plan can hold position, turn, change height, search with the camera, turn towards what it finds, and approach a found object (but not closer than a fixed floor of 1.0m). The language model runs on the ground station computer (not on board) and is queried once per flight; it does not re-plan as the flight proceeds. Speech input, multi-aircraft operation and outdoor flight are outside the scope.
+
+\section{Structure of the Thesis}
+\label{sec:structure}
+
+\Cref{ch:state-of-the-art} looks at the flight-related aspects and how it can fly without GNSS (GPS) signals, natural language interfaces for robots and drones, local \ac{LLM} inference,  open-vocabulary detection, and identifies the research gap. \Cref{ch:design} details the requirements and presents the architecture together with the alternatives that were rejected. \Cref{ch:implementation} is the implementation and the defects found in flight. \Cref{ch:evaluation} defines the methodology and reports the measurements (including the failures). \Cref{ch:conclusion} answers the research questions and concludes with a look at future work.
+

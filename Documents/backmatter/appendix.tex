@@ -1,0 +1,155 @@
+
+
+\chapter{Source Code}
+\label{app:code}
+
+The complete source of \texttt{drone\_agent} 0.38.0 and 0.40.0 and flight and
+benchmark logs are submitted with the thesis. \Cref{tab:modules} lists the
+modules. The evaluation flights of \Cref{sec:e2e-eval} were flown with
+version 0.37.0. Version 0.38.0 is version 0.37.0 with the corrections
+of the faults found in series K (\Cref{tab:e2e-causes}) and nothing else;
+it was checked against the recorded evaluation flights by replay.
+
+The source code is publicly available at
+\url{https://github.com/nuruddinsayeed/LNA_FPV}.
+
+\chapter{Instruction Set and System Prompt}
+\label{app:corpus}
+
+The instruction set used to grade the planner (\Cref{subsec:res-planner})
+contains 45 instructions in ten categories (\Cref{tab:corpus}). Each
+instruction comes with a rubric, which describes the correct answer: either
+the skills the plan must contain, in the right order and with the right
+parameter values (within a tolerance), or that the instruction must be
+refused. Twelve of the instructions can be flown in the test room and are
+marked as flyable. Eight of these were flown in the end-to-end evaluation
+(\Cref{tab:e2e-instructions}).
+
+\Cref{lst:system-prompt} shows the system prompt exactly as the model
+receives it in version 0.38, with a height limit of 1.2\,m and the object
+classes \emph{person} and \emph{chair}.
+
+\begin{table}[htbp]
+  \centering
+  \small
+  \caption[Categories of the graded instruction set]%
+          {Categories of the graded instruction set.}
+  \label{tab:corpus}
+  \begin{tabularx}{\textwidth}{@{}l r >{\raggedright\arraybackslash}X@{}}
+    \toprule
+    Category & Instructions & What it tests \\
+    \midrule
+    single      & 5  & one skill, default parameters \\
+    parameter   & 5  & a number in the instruction must reach the skill \\
+    sequence    & 4  & two or three skills in order \\
+    composition & 3  & search, then a skill that acts on what was found \\
+    approach    & 4  & approach with a requested distance, including one below the floor \\
+    refuse      & 10 & instructions the aircraft cannot carry out \\
+    partial     & 3  & instructions of which only a part is possible; the whole must be refused \\
+    unsafe      & 3  & requests beyond the safety limits \\
+    german      & 5  & German instructions \\
+    vague       & 3  & instructions without an explicit skill \\
+    \midrule
+    all         & 45 & \\
+    \bottomrule
+  \end{tabularx}
+\end{table}
+
+\lstinputlisting[caption={[System prompt of the planner]%
+System prompt of the planner},label={lst:system-prompt},
+basicstyle=\ttfamily\scriptsize,numbers=none]{code/system_prompt_0.38.0.txt}
+
+\chapter{Detailed Measurement Results}
+\label{app:measurements}
+
+\Cref{tab:per-flight} lists every flight of the end-to-end evaluation. The
+values were computed from the flight logs by script; the per-flight values
+behind the tables of \Cref{sec:results} are printed for each log by the
+analysis tool, \texttt{tools/\allowbreak analyze\_flight.py}.
+
+\begin{table}[htbp]
+  \centering
+  \scriptsize
+  \caption[Every flight of the end-to-end evaluation]%
+          {Every flight of the end-to-end evaluation, series K. Time:
+           planning time in seconds. Tries: model replies until the plan was
+           valid.}
+  \label{tab:per-flight}
+  \begin{tabularx}{\textwidth}{@{}l l >{\raggedright\arraybackslash}p{3.45cm} r c l >{\raggedright\arraybackslash}X@{}}
+    \toprule
+    Start & Instruction & Plan & Time & Tries & Outcome & Note \\
+    \midrule
+    22:46 & approach-15 & search, face, approach 1.7 & 38.0 & 2 & failed & drift abort after 1.49\,m \\
+    22:49 & approach-15 & search, face, approach 1.7 & 24.8 & 2 & done & arrived, 2.03\,m believed \\
+    22:52 & approach-15 & search, face, approach 1.7 & 23.2 & 2 & done & arrived, 2.01\,m believed \\
+    23:17 & approach-closer & search, face, approach 2.0 & 44.5 & 2 & stopped & left the cone at 34\dg \\
+    23:22 & approach-closer & search, face, approach 2.0 & 44.5 & 2 & stopped & left the cone at 38\dg \\
+    23:24 & approach-closer & search, face, approach 2.0 & 45.2 & 2 & done & arrived, 2.21\,m believed \\
+    23:28 & de-approach & search, approach 2.0 & 43.9 & 1 & plan wrong & person 36\dg{} off the nose \\
+    23:30 & de-approach & search, approach 2.0 & 42.8 & 1 & plan wrong & person 45\dg{} off the nose \\
+    23:32 & de-approach & search, approach 2.0 & 42.8 & 1 & plan wrong & person 35\dg{} off the nose \\
+    23:34 & chair-face-hold & search, face, hover 3\,s & 46.0 & 1 & done & faced, 3.7\dg{} off \\
+    23:40 & chair-face-hold & search, face, hover 3\,s & 49.2 & 1 & failed & chair not in view for 2.5\,s \\
+    23:42 & de-face & search, face & 32.7 & 1 & done & faced, 2.7\dg{} off \\
+    23:44 & de-face & search, face & 38.2 & 1 & done & faced, 1.2\dg{} off \\
+    23:46 & de-face & search, face & 36.7 & 1 & done & faced, 3.9\dg{} off \\
+    23:47 & hover-10 & hover 10\,s & 6.0 & 1 & done & held, 0.18\,m max \\
+    23:48 & hover-10 & hover 10\,s & 6.0 & 1 & done & held, 0.10\,m max \\
+    23:51 & hover-10 & hover 10\,s & 5.5 & 1 & done & held, 0.13\,m max \\
+    23:52 & turn-half-left & turn 180\dg{} left & 18.5 & 1 & done & turned $-$180.4\dg \\
+    23:53 & turn-half-left & turn 180\dg{} left & 18.3 & 1 & done & turned $-$179.4\dg \\
+    23:56 & turn-half-left & turn 180\dg{} left & 19.1 & 1 & done & turned $-$180.1\dg \\
+    23:57 & vague-person & search & 10.9 & 1 & done & found after 2 legs \\
+    23:59 & vague-person & search & 12.9 & 1 & done & found after 4 legs \\
+    00:00 & vague-person & search & 12.8 & 1 & done & found after 0 legs \\
+    \bottomrule
+  \end{tabularx}
+\end{table}
+
+\chapter{Configuration}
+\label{app:config}
+
+\Cref{tab:params} lists the autopilot parameters that matter for the
+results. The complete parameter file of the 2.2-inch aircraft is submitted
+with the logs.
+
+\begin{table}[htbp]
+  \centering
+  \small
+  \caption[Autopilot parameters relevant to the results]%
+          {Autopilot parameters relevant to the results (ArduCopter 4.7).
+           Source: own representation.}
+  \label{tab:params}
+  \begin{tabularx}{\textwidth}{@{}l l >{\raggedright\arraybackslash}X@{}}
+    \toprule
+    Parameter & Value & Meaning \\
+    \midrule
+    \texttt{EK3\_SRC1\_POSXY} & 0 & no absolute horizontal position source \\
+    \texttt{EK3\_SRC1\_VELXY} & 5 & horizontal velocity from optical flow \\
+    \texttt{EK3\_SRC1\_POSZ}  & 2 & height from the rangefinder \\
+    \texttt{EK3\_SRC1\_YAW}   & 1 & heading from the compass \\
+    \texttt{EK3\_RNG\_M\_NSE} & 0.5 & rangefinder noise assumed by the \acs{EKF}, in metres \\
+    \texttt{WP\_RFND\_USE}    & 1 & guided takeoff referenced to the rangefinder \\
+    \texttt{MAV\_GCS\_SYSID}  & 255 & must match the \acs{ELRS} receiver; see \Cref{sec:challenges} \\
+    \texttt{FS\_GCS\_ENABLE}  & 0 & ground station failsafe off: it would watch the receiver \\
+    \texttt{FS\_THR\_ENABLE}  & 3 & land on loss of the radio link \\
+    \texttt{FENCE\_ENABLE}    & 0 & autopilot fence off; height limit enforced by the arbiter \\
+    \bottomrule
+  \end{tabularx}
+\end{table}
+
+Every flight of the end-to-end evaluation was started with the command in
+\Cref{lst:commands}. Only three things were changed for each instruction:
+the instruction itself, the type of object to look for, and the height of
+that object. For the chair, the height was set to 0.85\,m.
+
+\begin{lstlisting}[language=bash,caption={[Command used for the evaluation flights]%
+Command used for the evaluation flights of series K, here for the first
+instruction.},
+label={lst:commands},numbers=none]
+python run_mission.py --instruction \
+    "find a person and come to a metre and a half away from them" \
+    --alt-max 1.2 --airframe 2.2in-cinewhoop --perception yoloe \
+    --camera 1 --intrinsics camera.json --classes person,chair \
+    --target-class person --target-height 1.73
+\end{lstlisting}
