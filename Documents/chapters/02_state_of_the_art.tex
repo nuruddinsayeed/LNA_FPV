@@ -279,8 +279,9 @@ picture (\Cref{subsec:execution}).
 
 The approaches are compared on six criteria that follow from the problem
 statement: where the \ac{LLM} model runs; what the model produces; a validator checks
- that output before it is executed; what was controlled with the model; 
- and whether flights or runs on real
+ that output before it is executed; what was controlled with the model;
+  whether flights or runs on real and Is the system designed for FPV drones with 
+  analog video transmission, without requiring any additional hardware?
 hardware or in simulation. \Cref{tab:approach-comparison}
 
 \begin{table}[htbp]
@@ -311,6 +312,76 @@ hardware or in simulation. \Cref{tab:approach-comparison}
     \bottomrule
   \end{tabularx}
 \end{table}
+
+\paragraph{SayCan~\cite{ahn2022saycan}.} The idea of SayCan is close to
+that of this thesis. A large language model works with a fixed set of robot
+skills and gives each skill a score. The score also reflects whether the
+robot can actually carry out the skill in its current environment, which is
+the same goal as the validator in this thesis. However, SayCan was built for
+a mobile manipulator with a remote model, not for a flying robot with a
+local one.
+
+\paragraph{Code as Policies~\cite{liang2023code}.} The model writes robot
+policy code that is executed directly on the robot. This lets the model
+create behaviour that was never defined, or checked, in advance. For a
+flying robot, every possible outcome must be known before it flies. This
+thesis therefore gives up the freedom of generating code at runtime and uses
+a fixed list of skills instead, each of which is tested and behaves
+predictably.
+
+\paragraph{Inner Monologue~\cite{huang2022inner}.} The model plans a
+sequence of skills, receives feedback after each one, for example whether it
+succeeded or what the robot now sees, and then plans again. This lets the
+robot recover from failed steps, which the system in this thesis cannot do
+yet (\Cref{sec:future-work}). It could also make more complex tasks
+possible. A flying drone, however, cannot simply stop and wait while the
+model thinks again, and in Inner Monologue a remote model is asked many
+times during execution without its new plans being checked. How far this
+approach can be used on a flying robot is still an open question.
+
+\paragraph{RT-2~\cite{brohan2023rt2}.} A large vision-language-action model
+is trained on web and robot data and outputs the robot's movements
+directly. This lets it apply knowledge from the web to real-world tasks.
+However, it needs large amounts of robot training data and a server to run
+on, and there is no layer between the model and the motors that could catch
+a wrong action.
+
+\paragraph{Vemprala et al.\ \cite{vemprala2023chatgpt}.} ChatGPT writes code
+over a library of drone functions, tested both in simulation and on a real
+drone. This showed early that a general language model can control a drone
+without special training. The model runs remotely, and its code is not
+checked by the system before it runs on the drone, so correctness depends
+on the user reading it.
+
+\paragraph{TypeFly~\cite{chen2023typefly}.} The model writes a program in a
+small language made for drones, and its programs are partly checked. The
+system flies a small commercial drone. The model also runs remotely, and the
+drone streams its video over Wi-Fi, which gives a shorter range than the
+analog video transmitter and the \ac{ELRS} link used in this thesis.
+
+\paragraph{FLUC~\cite{nunes2025fluc}.} FLUC is similar to this thesis in two
+ways: it uses a local model, and it flies with ArduPilot. The model writes
+Python mission code for ArduPilot using a function library, and the authors
+compared three open models. The code is not checked before it runs, and the
+system was tested only in simulation, not on a real drone.
+
+\paragraph{Lim et al.\ \cite{lim2025takingflight}.} A local language model
+and a vision-language model run on a ground station and control a PX4
+quadcopter. This lets the drone avoid an obstacle and approach an object,
+both in simulation and on a real aircraft. The drone, however, carries a
+Jetson companion computer and a depth camera. This makes it much heavier
+than the small \ac{FPV} drones this thesis targets, which carry no companion
+computer, and the approach would not work on a very small drone.
+
+\paragraph{Baig et al.\ \cite{baig2026llmdecision}.} An object detector
+describes the scene, and an open model chooses one of six simple actions at
+every step. This is the closest work to this thesis: it also uses YOLOE and
+open models. Because the model controls the drone step by step, most models
+failed the mission, and the system was tested only in simulation. In this
+thesis, these tasks are handled by fixed skills, and the model plans only
+once. With a well-calibrated drone, this gave a high rate of correct plans
+and successful flights, even with smaller models of 8 and 21 billion
+parameters (\Cref{sec:e2e-eval}).
 
 \Cref{fig:approach-matrix} condenses the table into six yes-or-no
 properties. Only this thesis has all six.
