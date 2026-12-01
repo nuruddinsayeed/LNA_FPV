@@ -11,10 +11,6 @@ the shape is already cut for them.
 
 *Click the image to watch the video on YouTube.*
 
-[![Watch the second demo on YouTube](https://img.youtube.com/vi/ula6TBf8P14/hqdefault.jpg)](https://youtu.be/ula6TBf8P14)
-
-*Click the image to watch the second video on YouTube.*
-
 ## Layout
 
 ```
