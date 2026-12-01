@@ -228,13 +228,13 @@ To act on an instruction the drone needs to know what it's seeing. The conventio
 
 In this thesis, detection is not enough; it is also important to detect the object's direction. To know it, camera parameters such as focal length are also important. Camera calibration can provide this information, such as checkerboard calibration from several angles \cite{zhang2000flexible}. But as FPV cameras typically use wide-angle lenses, Kannala and Brandt \cite{kannala2006generic} fits better with this thesis. As FPV drone cameras are typically mounted at a higher angle, and this model does not consider the camera angle relative to the drone frame, it is important to measure the camera angle relative to the drone separately.
 
-To tell the drone to approach, we also need to measure the distance of an object from the camera lens, but this is normally done with a stereo depth camera or TOF camera. In this thesis, because the drone is expected to be small, only FPV feed from a single camera is used, but this comes at the cost of lower accuracy than depth cameras. 
+To tell the drone to approach, the distance of the object from the camera lens needs to be measured, but this is normally done with a stereo depth camera or TOF camera. In this thesis, because the drone is expected to be small, only FPV feed from a single camera is used, but this comes at the cost of lower accuracy than depth cameras. 
 There are three common approaches:
 \begin{itemize}
   \item \textbf{Known size.} If the real size of the object is known, its
     size in the picture gives its distance \cite{hartley2004multiple}. This 
-    fails when the object is only partly in view. And we can expect the object to 
-    be onle party in view when the drone is too close or the object is big enough.
+    fails when the object is only partly in view. And the object is expected to 
+    be only partly in view when the drone is too close or the object is big enough.
   \item \textbf{Parallax.} If the camera moves sideways by a known amount,
     the object shifts in the picture, and the shift gives the distance by
     triangulation \cite{hartley2004multiple}. This

@@ -123,7 +123,13 @@ measure motion; \Cref{fig:floors} shows the floors of the two rooms.
 \end{itemize}
 
 \section{Results of the Development Flights}
-\label{sec:results}
+\label{sec:results} 
+The development flights 
+were conducted in series A to J and L, with each series focusing different parts 
+of the system, such as basic behavior of the aircraft, rotation performance, the approach skill, and the planner. 
+The findings from these flights 
+shaped the final version of the system, which was then evaluated end-to-end in 
+\Cref{sec:e2e-eval}.
 
 \subsection{Baseline Flight Behavior}
 \label{subsec:res-baseline}
@@ -1052,6 +1058,11 @@ whole gap is in refusals.
 
 \section{End-to-End Evaluation}
 \label{sec:e2e-eval}
+
+This section evaluates the whole system as an operator would use it: an
+instruction is typed, the model plans, the operator confirms, and the
+aircraft flies. Series K and M flew with the 2.2-inch
+aircraft, and series N repeated with the 3.5-inch aircraft.
 
 \subsection{Protocol}
 \label{subsec:e2e-protocol}

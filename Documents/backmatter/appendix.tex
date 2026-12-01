@@ -118,7 +118,7 @@ with the logs.
   \small
   \caption[Autopilot parameters relevant to the results]%
           {Autopilot parameters relevant to the results (ArduCopter 4.7).
-           Source: own representation.}
+          }
   \label{tab:params}
   \begin{tabularx}{\textwidth}{@{}l l >{\raggedright\arraybackslash}X@{}}
     \toprule
@@ -128,9 +128,8 @@ with the logs.
     \texttt{EK3\_SRC1\_VELXY} & 5 & horizontal velocity from optical flow \\
     \texttt{EK3\_SRC1\_POSZ}  & 2 & height from the rangefinder \\
     \texttt{EK3\_SRC1\_YAW}   & 1 & heading from the compass \\
-    \texttt{EK3\_RNG\_M\_NSE} & 0.5 & rangefinder noise assumed by the \acs{EKF}, in metres \\
+    \texttt{EK3\_RNG\_M\_NSE} & 0.1 & rangefinder noise assumed by the \acs{EKF}, in metres \\
     \texttt{WP\_RFND\_USE}    & 1 & guided takeoff referenced to the rangefinder \\
-    \texttt{MAV\_GCS\_SYSID}  & 255 & must match the \acs{ELRS} receiver; see \Cref{sec:challenges} \\
     \texttt{FS\_GCS\_ENABLE}  & 0 & ground station failsafe off: it would watch the receiver \\
     \texttt{FS\_THR\_ENABLE}  & 3 & land on loss of the radio link \\
     \texttt{FENCE\_ENABLE}    & 0 & autopilot fence off; height limit enforced by the arbiter \\
@@ -153,3 +152,272 @@ python run_mission.py --instruction \
     --camera 1 --intrinsics camera.json --classes person,chair \
     --target-class person --target-height 1.73
 \end{lstlisting}
+
+% ======================================================================
+% DRAFT -- deployment guide. Check every step and every \TODO.
+% ======================================================================
+\chapter{Deployment Guide}
+\label{app:deployment}
+
+This appendix lists the steps from new parts to a flying system. It
+assumes the hardware of \Cref{tab:airframes} and \Cref{tab:platform} and
+the software versions in \Cref{tab:deploy-versions}. Commands are run in
+the folder \texttt{src} of the source code (\Cref{app:code}).
+
+\section{Hardware and Software Versions}
+
+\begin{table}[htbp]
+  \centering
+  \small
+  \caption[Software versions of the deployed system]%
+          {Software versions of the deployed system.}
+  \label{tab:deploy-versions}
+  \begin{tabularx}{\textwidth}{@{}l>{\raggedright\arraybackslash}X@{}}
+    \toprule
+    Component & Version \\
+    \midrule
+    Operating system         & macOS 26.6.2, Apple M4 Pro \\
+    Python                   & 3.14.6 \\
+    \texttt{drone\_agent}    & 0.40.0 \\
+    Python packages          & pinned in \texttt{src/requirements.txt}; main ones: \texttt{pymavlink} 2.4.49, \texttt{ultralytics} 8.4.214, \texttt{torch} 2.15.0, \texttt{opencv-python} 5.0.0.93, \texttt{numpy} 2.5.4 \\
+    Ollama                   & 0.40.19 \\
+    Language models          & \texttt{gpt-oss:20b} (ID \texttt{17052f91a42e}), \texttt{qwen3:8b} (ID \texttt{500a1f067a9f}) \\
+    Detector weights         & \texttt{yoloe-11s-seg.pt} \\
+    Flight firmware          & ArduCopter 4.7.0 with Flywoo F745 and ArduCopter 4.7.1 with MicoAir743; \\
+    \acs{ELRS} firmware      & transmitter module Radiomaster GX12 with ELRS version 4.0.0; receiver RP1 V2 with ELRS version 4.0.0 \\
+    Configuration tool       & Mission Planner \\
+    \bottomrule
+  \end{tabularx}
+\end{table}
+
+\section{Aircraft}
+
+\begin{enumerate}
+  \item Assemble the aircraft, flash ArduCopter 4.7, calibrate the sensors
+        and tune the harmonic notch as described in the handbook by Baun
+        \cite{baun2026aidrones}. The parts are listed in
+        \Cref{tab:airframes}; the vibration measures and the notch settings
+        of this work are in \Cref{subsec:build-vibration} and
+        \Cref{subsec:notch}.
+  \item Some important values are in \Cref{tab:params}. It is not suggested to directly load the parameter files sumitted with this thesis, 
+  as the uart baud rate and the serial port of the receiver may differ. For reference, 
+  the parameter files are \:
+        \texttt{2.2inch\_params.param} for the 2.2-inch aircraft or
+        \texttt{3.5inc\_params.param} for the 3.5-inch aircraft.
+  \item Check the parameters against what the software expects. The
+        result must contain no \texttt{BLOCK}:
+\begin{lstlisting}[language=bash,numbers=none]
+python tools/check_params.py 2.2inch_params.param
+python tools/check_params.py 3.5inc_params.param --forward-rf
+\end{lstlisting}
+  \item Fly once by hand in \texttt{ALT\_HOLD} and check that the
+        aircraft holds its height and the vibration levels are low.
+\end{enumerate}
+
+\section{Radio Link}
+
+\begin{enumerate}
+  \item Flash the transmitter and the receiver with \acs{ELRS} 4.0.0 or
+        higher, enable MAVLink mode and connect the ground station over
+        MAVLink as described in the handbook by Baun
+        \cite{baun2026aidrones}.
+  \item Use the settings of this work: packet rate \texttt{333Hz Full}
+        (\Cref{subsec:radio-link}), the receiver on \texttt{SERIAL2} as
+        MAVLink2 at 460\,800 baud, and the ground station connection
+        \texttt{udpin:0.0.0.0:14550}.
+  \item Set \texttt{MAV\_GCS\_SYSID} to match the system ID used by the
+        transmitter (\Cref{tab:params}).
+\end{enumerate}
+
+\section{Ground Station}
+
+\begin{enumerate}
+  \item Install Python 3.14 and Ollama 0.40.19.
+  \item Install the software:
+\begin{lstlisting}[language=bash,numbers=none]
+cd src
+python3 -m venv .venv
+source .venv/bin/activate
+pip install -r requirements.txt
+\end{lstlisting}
+  \item Download the language model and check its ID against
+        \Cref{tab:deploy-versions}:
+\begin{lstlisting}[language=bash,numbers=none]
+ollama pull gpt-oss:20b
+ollama list
+\end{lstlisting}
+  \item Put \texttt{yoloe-11s-seg.pt} into \texttt{src}.
+  \item Run the offline test. All checks must pass:
+\begin{lstlisting}[language=bash,numbers=none]
+python tools/offline_check.py
+python run_mission.py --version
+\end{lstlisting}
+\end{enumerate}
+
+\section{Camera Calibration}
+\label{sec:deploy-camera}
+
+The camera is calibrated through the full video path: camera, video
+transmitter, receiver and capture card.
+
+\begin{enumerate}
+  \item Print the checkerboard (A2, $10\times7$ squares of 55\,mm):
+\begin{lstlisting}[language=bash,numbers=none]
+python tools/make_board.py
+\end{lstlisting}
+  \item Find the capture card and check that the board is detected:
+\begin{lstlisting}[language=bash,numbers=none]
+python tools/calibrate_camera.py devices
+python tools/calibrate_camera.py probe --camera 1
+\end{lstlisting}
+  \item Measure the lens. Hold the board still in different positions
+        until the tool has enough views (\Cref{fig:deploy-board}).
+        The reprojection error should be below 0.5\,px
+        (\Cref{tab:results-calibration}):
+\begin{lstlisting}[language=bash,numbers=none]
+python tools/calibrate_camera.py intrinsics --camera 1 \
+    --board 9x6 --square-mm 55 --out camera.json
+\end{lstlisting}
+  \item Measure the camera tilt with the aircraft level, facing a wall.
+        The first command draws the camera's horizon; mark it on the wall,
+        measure its height and the lens height, and read the yellow scale
+        where the wall meets the floor (\Cref{fig:deploy-tilt}):
+\begin{lstlisting}[language=bash,numbers=none]
+python tools/calibrate_camera.py tilt --camera 1 --out camera.json
+python tools/calibrate_camera.py tilt --camera 1 --out camera.json \
+    --mark-height H --camera-height C --junction-v V
+\end{lstlisting}
+\end{enumerate}
+
+\begin{figure}[htbp]
+  \centering
+  \begin{subfigure}[b]{0.48\textwidth}
+    \centering
+    \includegraphics[width=\textwidth]{figures/camera_calibration.png}
+    \caption{Lens calibration: the corners found on the board.}
+    \label{fig:deploy-board}
+  \end{subfigure}\hfill
+  \begin{subfigure}[b]{0.42\textwidth}
+    \centering
+    \includegraphics[width=\textwidth]{figures/camera_horizon.png}
+    \caption{Tilt: the camera's horizon (red line) on the wall.}
+    \label{fig:deploy-tilt}
+  \end{subfigure}
+  \caption[Camera calibration steps (repeated)]%
+          {Camera calibration steps, repeated from
+           \Cref{fig:camera-calibration} and \Cref{fig:camera-horizon}.}
+  \label{fig:deploy-camera}
+\end{figure}
+
+\section{First Flight}
+
+\begin{enumerate}
+  \item Before autonomous test, it is important to test the stable flight in loiter mode and the detector with the aircraft on a stand.
+  \item Fly the smoke test, a 360\dg{} search without the language model:
+\begin{lstlisting}[language=bash,numbers=none]
+python run_mission.py rotate_search --sweep 360 \
+    --alt-max 1.2 --airframe 2.2in-cinewhoop
+\end{lstlisting}
+  \item Fly an instruction. The plan is shown and flown only after it is
+        confirmed:
+\begin{lstlisting}[language=bash,numbers=none]
+export DRONE_LLM_URL=http://localhost:11434/v1
+export DRONE_LLM_MODEL=gpt-oss:20b
+python run_mission.py \
+  --instruction "look for a person" \
+  --alt-max 1.2 --airframe 2.2in-cinewhoop \
+  --perception yoloe --camera 1 \
+  --intrinsics camera.json --classes person,chair
+\end{lstlisting}
+  \item Check the flight log:
+\begin{lstlisting}[language=bash,numbers=none]
+python tools/analyze_flight.py logs/<flight>.jsonl
+\end{lstlisting}
+\end{enumerate}
+
+\section{Ground Station Application: RemoteFly}
+\label{sec:deploy-remotefly}
+
+RemoteFly \cite{remotefly2026} is a browser-based ground station
+application written alongside this thesis. It can be used to test the
+interface of this thesis without the command line: it runs
+\texttt{run\_mission.py} in the background and shows the video, the
+telemetry, the plan and the logs. It needs the following setup in the
+\emph{Setup} tab (\Cref{fig:remotefly-setup}):
+
+\begin{enumerate}
+  \item In \texttt{DRONE\_AGENT FOLDER}, give the path of the folder
+        \texttt{src} of the source code (the folder that contains
+        \texttt{run\_mission.py}).
+  \item Install the Python requirements of both parts in the same
+        environment: those of \texttt{drone\_agent}
+        (\texttt{src/requirements.txt}) and those of the RemoteFly backend
+        (\texttt{backend/requirements.txt}):
+\begin{lstlisting}[language=bash,numbers=none]
+pip install -r src/requirements.txt
+pip install -r remote_fly/backend/requirements.txt
+\end{lstlisting}
+  \item Under \emph{Drones}, add the aircraft with its name and the camera
+        calibration file made in \Cref{sec:deploy-camera}
+        (e.g.\ \texttt{camera.json}), and select it.
+  \item Under \emph{Language model}, give the model name and the address
+        of the local model server; for Ollama this is
+        \url{http://localhost:11434/v1}. For voice instructions, also give the address of the speech
+        recognition (\acs{STT}) server under \emph{Voice instructions}.
+\end{enumerate}
+
+A mission is then started from the \emph{Flight} tab
+(\Cref{fig:remotefly-flight}) or the \emph{Mission} tab: the instruction
+is typed or spoken, the plan is shown, and the aircraft flies only after
+the plan is approved.
+
+\begin{figure}[htbp]
+  \centering
+  \begin{tikzpicture}
+    \node[anchor=south west, inner sep=0] (img)
+      {\includegraphics[width=\textwidth]{figures/remotefly_setup.jpg}};
+    \begin{scope}[x={(img.south east)}, y={(img.north west)},
+                  every node/.style={circle, fill=red, text=white,
+                  font=\bfseries\footnotesize, inner sep=1.5pt}]
+      \draw[red, very thick] (0.455,0.060) rectangle (0.985,0.104);
+      \node at (0.455,0.104) {1};
+      \draw[red, very thick] (0.447,0.749) rectangle (0.994,0.946);
+      \node at (0.447,0.946) {3};
+      \draw[red, very thick] (0.005,0.648) rectangle (0.443,0.946);
+      \node at (0.02,0.946) {4};
+      \draw[red, very thick, dashed] (0.005,0.325) rectangle (0.443,0.641);
+      \node at (0.02,0.641) {4};
+    \end{scope}
+  \end{tikzpicture}
+  \caption[RemoteFly: Setup tab]%
+          {The \emph{Setup} tab of RemoteFly. The numbers match the steps above. 1: folder of the source
+           code; 3: aircraft with its camera calibration file; 4: language
+           model server and, for voice instructions, the \acs{STT} server
+           (dashed).}
+  \label{fig:remotefly-setup}
+\end{figure}
+
+\begin{figure}[htbp]
+  \centering
+  \includegraphics[width=\textwidth]{figures/remotefly_flight.jpg}
+  \caption[RemoteFly: Flight tab]%
+          {The \emph{Flight} tab of RemoteFly: the instruction and the plan
+           (left), the live video (centre), the telemetry and the emergency
+           landing (right), and the logs (bottom).}
+  \label{fig:remotefly-flight}
+\end{figure}
+
+\section{Common Problems}
+
+\begin{description}[leftmargin=0pt, style=unboxed]
+  \item[GUIDED refuses to arm (``Need Position Estimate'').] Either the flow and 
+        rangefinder sensors are not correctly configured or the flow
+        sensor has no texture to see; use a textured floor, or start with
+        \texttt{--handover}.
+  \item[The aircraft climbs during the flight.] Vibration or the
+        rangefinder noise; see \Cref{subsec:res-altitude}.
+  \item[No picture or no board found.] Wrong camera index; run
+        \texttt{calibrate\_camera.py devices}.
+  \item[Wrong bearings toward the picture edges.] \texttt{--intrinsics}
+        was not given.
+\end{description}

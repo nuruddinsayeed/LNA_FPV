@@ -213,7 +213,7 @@ analyzes the video (\Cref{tab:platform}). There, the same
 computation costs no flight time and no payload: the model plans before
 takeoff, in 5.5 to 49.2\,s with \texttt{qwen3:8b} and 3.0 to 13.2\,s with
 \texttt{gpt-oss:20b} (\Cref{subsec:e2e-planning}), and the detector processes 15 to 16
-pictures per second on the processor (\Cref{subsec:e2e-flight}).
+pictures per second on the processor.
 
 \paragraph{What it costs.} Every loop above the autopilot now runs through
 the radio. The skills see the aircraft's position and attitude about four
@@ -570,7 +570,7 @@ which happens before takeoff.
 
 \paragraph{The autopilot's fence as the height limit.} The autopilot has its
 own altitude fence. It proved unusable in the default configuration on an
-aircraft without a home position (\Cref{sec:challenges}), and it is judged
+aircraft without a home position, and it is judged
 on an altitude estimate that reads low. The height limit was therefore
 implemented in the arbiter, using the rangefinder.
 

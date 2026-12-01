@@ -21,7 +21,8 @@ tuned to be able to fly indoor. This section describes the two airframes
 (\Cref{subsec:flight-stack}), how vibration was treated in the build
 (\Cref{subsec:build-vibration}) and how the gyro filters were tuned
 (\Cref{subsec:notch}). \Cref{tab:platform} lists the ground station and the
-software.
+software. \Cref{app:deployment} gives the steps to set up the whole
+system from new parts.
 
 \begin{table}[htbp]
   \centering
@@ -236,9 +237,9 @@ than to its vibration.
     \texttt{INS\_GYRO\_FILTER}, gyro low-pass (Hz)            & 162 & 101 \\
     \texttt{MOT\_PWM\_TYPE}, \texttt{SERVO\_BLH\_BDMASK}       & 5 (DShot300), 15 (bidirectional on all four motors) & 5 (DShot300), 15 (bidirectional on all four motors) \\
     Rate controller roll and pitch: P, I, D                   & 0.11, 0.11, 0.0009 & 0.135, 0.135, 0.0036 \\
-    Motor speed in hover                                      & about 24\,000\,rpm & \TODO{value} \\
-    Notch centres in hover, one per motor                     & 395--434\,Hz & \TODO{value} \\
-    Vertical vibration level, floor with motors running / hover & 3.7 / 9.0 & \TODO{values} \\
+    Motor speed in hover                                      & about 24\,000\,rpm & about 13\,700\,rpm \\
+    Notch centres in hover, one per motor                     & 395--434\,Hz & 216--240\,Hz \\
+    Vertical vibration level, floor with motors running / hover & 3.7 / 9.0 & 0.2 / 3.2 \\
     \bottomrule
   \end{tabularx}
 \end{table}
