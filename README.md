@@ -1,5 +1,7 @@
 # drone_agent
 
+[![Version](https://img.shields.io/github/v/release/nuruddinsayeed/LNA_FPV?label=version)](https://github.com/nuruddinsayeed/LNA_FPV/releases/latest)
+
 Ground-station control stack for an indoor GPS-denied ArduPilot quad over an
 ELRS MAVLink link. This is the spine: deterministic skills, a safety arbiter,
 and synchronised logging. No LLM, no vision — those attach to it later, and
@@ -61,6 +63,25 @@ a stale extracted copy rather than a bug.
 
 `offline_check.py` runs the real arbiter, skills and recorder against a
 simulated vehicle. Run it after every change to the stack.
+
+## Versions
+
+The version is `__version__` in `src/drone_agent/__init__.py`, and what changed
+in each one is in [CHANGELOG.md](CHANGELOG.md). To publish a new version:
+
+1. Change `__version__` and add a `## <version> - <date>` section at the top of
+   `CHANGELOG.md`.
+2. Commit and push.
+3. Tag that commit and push the tag:
+
+```bash
+git tag -a v0.40.0 -m "drone_agent 0.40.0"
+git push origin v0.40.0
+```
+
+The tag starts `.github/workflows/release.yml`, which creates the GitHub
+Release with the notes from the changelog. It stops with an error if the tag
+and `__version__` differ.
 
 ## Running
 
