@@ -21,11 +21,26 @@ the box nearest the nose: on 2026-11-16 that turned the aircraft toward a
 second, rejected detection 87 deg away from the person the search had found,
 twice.
 
-It never uses a bearing taken while turning. The picture is about a quarter
-of a second old when a skill sees it, which at 20 deg/s is five degrees of
-error that no calibration can remove. A bearing taken at rest has no such
-term, and because every turn is followed by a new measurement, an error in
-the camera model or in the EKF's heading only costs another iteration.
+It never decides on a bearing taken while turning. The picture is about a
+quarter of a second old when a skill sees it, which at 20 deg/s is five
+degrees of error that no calibration can remove. A bearing taken at rest has
+no such term, and because every turn is followed by a new measurement, an
+error in the camera model or in the EKF's heading only costs another
+iteration.
+
+One exception, for the first turn only (0.41.3). A search stops the moment
+it accepts the target, still turning, and until 0.41.3 this skill then held
+the heading the search had stopped at. The search's turn ran on for half a
+second, and the hold pulled the nose back as far, AWAY from the target:
+11-15 deg on 5 of 8 VIO acquisitions on 13 Dec, which the pilot saw as a
+swing to the wrong side. The turn toward the target came 1.6-3.3 s after
+the sighting. Handed a sighting the search made under HANDOVER_FRESH_S
+ago, it now turns at once to the heading the search saw the target at,
+less HANDOVER_LAG_S of the search's turn (the picture's age: that sighting
+pointed 4.4 deg past the target on average, 0.8-8.2 deg). The turn goes
+the shortest way, because the autopilot's own heading target is a few
+degrees ahead of the one in telemetry while it turns. What it then measures
+at rest decides, as before.
 
 The yaw mechanics are rotate_search's, unchanged, because those are the ones
 that have flown.
@@ -49,6 +64,7 @@ from enum import Enum
 from typing import Any, Dict, List, Optional
 
 from ..config import Config
+from ..motion import motion
 from ..safety.arbiter import SetpointRequest
 from ..world.state import WorldState, wrap_pi
 from .base import PreconditionResult, SkillStatus, register
@@ -106,6 +122,9 @@ class FaceTarget(HoldingSkill):
     NUDGE_QUIET_S = 0.4       # no sample while the nudge is still turning
     NUDGE_SETTLE_S = 0.8      # instead of the 2 s after a full turn
     NUDGE_LEAD_MAX_DEG = 6.0  # the most a nudge leads by
+    # 0.41.3: the first turn from a search's sighting (see the module note).
+    HANDOVER_FRESH_S = 2.0
+    HANDOVER_LAG_S = 0.2      # 4.4 deg at the 20 deg/s the search turns
 
     accepts_handover = True
 
@@ -118,7 +137,17 @@ class FaceTarget(HoldingSkill):
         self.handover = handover or {}
         self.target_class = (target_class or "").strip().lower()
         self.tolerance = float(tolerance_deg)
-        self.rate_dps = cfg.skills.yaw_rate_dps
+        # 0.41.4: how it turns follows the position source (motion.py).
+        # On flow: 15 deg/s, no single turn over 30 deg, 2.5 s still
+        # after one, and nudges -- jumps in the held heading -- of at
+        # most 10 deg. On VIO: 30 deg/s and 1 s.
+        self.rate_dps = motion(cfg, "yaw_rate_dps")
+        self.turn_settle_s = motion(cfg, "turn_settle_s")
+        self.turn_max = motion(cfg, "turn_max_deg")
+        self.NUDGE_MAX_DEG = motion(cfg, "nudge_max_deg")
+        self.NUDGE_SETTLE_S = motion(cfg, "nudge_settle_s")
+        if 0.0 < self.turn_max < 45.0:
+            self.MAX_TURNS = FaceTarget.MAX_TURNS + 2
         self.phase = FacePhase.MEASURE
         self._t_phase = 0.0
         self._bearings: List[float] = []
@@ -137,6 +166,14 @@ class FaceTarget(HoldingSkill):
         self.nudges = 0
         self._quiet_until = 0.0
         self._nudged_last = False     # the last correction was a nudge
+        # 0.41: when the skill began, so a target missing from the first
+        # frame is given LOST_S to appear instead of being lost at once.
+        self._t_begin: Optional[float] = None
+        # 0.41.3: the direction to send with the next CONDITION_YAW, when
+        # not the turn's own (0: the shortest way), and a hold to send at
+        # once rather than at the uplink's rate.
+        self._cmd_dir: Optional[int] = None
+        self._send_now = False
 
     # ------------------------------------------------------------------
 
@@ -147,6 +184,7 @@ class FaceTarget(HoldingSkill):
 
     def on_start(self, world: WorldState) -> None:
         self.capture_hold(world)
+        self._t_begin = world.t_mono
         self._heading = self.hold_yaw
         h = self.handover
         self.lock = TargetLock(
@@ -160,6 +198,55 @@ class FaceTarget(HoldingSkill):
         self._enter(FacePhase.MEASURE, world)
         if world.pose is not None:
             self.metrics["start_heading_deg"] = round(world.pose.yaw_deg, 1)
+        self._turn_from_handover(world)
+
+    def _turn_from_handover(self, world: WorldState) -> bool:
+        """
+        0.41.3: a search saw the target a moment ago: turn toward where it
+        saw it now, instead of first holding the heading the search
+        stopped at (the module note says why). False, and nothing changed,
+        when there is no such sighting.
+        """
+        h = self.handover
+        if (not self.cfg.skills.face_turn_on_handover or world.pose is None
+                or (h.get("target_class") or "").strip().lower()
+                != self.target_class):
+            return False
+        t_seen, hd, b = (h.get("_t_acquired"), h.get("heading_deg"),
+                         h.get("bearing_deg"))
+        if t_seen is None or hd is None or b is None:
+            return False
+        age = world.t_mono - float(t_seen)
+        if not -0.5 <= age <= self.HANDOVER_FRESH_S:
+            return False
+        lag = float(h.get("_turn_rate_dps") or 0.0) * self.HANDOVER_LAG_S
+        target = wrap_pi(math.radians(float(hd) + float(b) - lag))
+        err = math.degrees(wrap_pi(target - world.pose.yaw_rad))
+        self.metrics["handover_turn"] = {
+            "to_heading_deg": round(math.degrees(target), 1),
+            "from_heading_deg": round(world.pose.yaw_deg, 1),
+            "turn_deg": round(err, 1), "lag_deg": round(lag, 1),
+            "age_s": round(age, 2)}
+        if abs(err) < max(self.MIN_TURN_DEG, self.tolerance):
+            # Near enough already: hold that heading, sent at once so that
+            # the search's turn stops there, and measure.
+            self._heading = target
+            self._send_now = True
+            return False
+        if self.turn_max > 0 and abs(err) > self.turn_max:
+            # 0.41.4: on flow no turn is bigger than this; what is left is
+            # measured at rest and turned after.
+            err = math.copysign(self.turn_max, err)
+            target = wrap_pi(world.pose.yaw_rad + math.radians(err))
+            self.metrics["handover_turn"]["turn_deg"] = round(err, 1)
+            self.metrics["handover_turn"]["limited_to_deg"] = self.turn_max
+        self._turn_target = target
+        self._turn_dir = 1 if err > 0 else -1
+        self._turn_step = abs(err)
+        self._cmd_dir = 0
+        self._nudged_last = False
+        self._enter(FacePhase.COMMAND, world)
+        return True
 
     def _enter(self, phase: FacePhase, world: WorldState) -> None:
         self.phase = phase
@@ -223,7 +310,12 @@ class FaceTarget(HoldingSkill):
             f"looking for {self.target_class}"
             + (f" (track {self.lock.track_id})" if self.lock.track_id
                else ""))
-        lost = self.lock.lost_for(world)
+        if self._send_now and self.hold is not None:
+            self.request = SetpointRequest.position(
+                self.hold[0], self.hold[1], self.hold[2], self._heading,
+                self.request.reason, immediate=True)
+            self._send_now = False
+        lost = self.lock.lost_for(world, self._t_begin)
         if lost > self.LOST_S:
             return self.fail(
                 f"{self.target_class} is not in view",
@@ -285,6 +377,8 @@ class FaceTarget(HoldingSkill):
                 lock=self.lock.to_log())
         self._nudged_last = False
         step = max(abs(bearing), self.MIN_TURN_DEG)
+        if self.turn_max > 0:
+            step = min(step, self.turn_max)
         self._turn_dir = 1 if bearing > 0 else -1
         self._turn_target = wrap_pi(world.pose.yaw_rad
                                     + math.radians(self._turn_dir * step))
@@ -335,11 +429,15 @@ class FaceTarget(HoldingSkill):
 
     def _tick_command(self, world: WorldState,
                       obj: Optional[Dict[str, Any]]) -> SkillStatus:
+        direction = self._turn_dir if self._cmd_dir is None else self._cmd_dir
         self.request = SetpointRequest.yaw(
             math.degrees(self._turn_target) % 360.0, self.rate_dps,
-            self._turn_dir,
+            direction,
             reason=f"turn {self.turns + 1}: {self._turn_dir * self._turn_step:+.0f} deg "
-                   f"toward {self.target_class}")
+                   f"toward {self.target_class}"
+                   + (" where the search saw it" if self._cmd_dir == 0
+                      else ""))
+        self._cmd_dir = None
         self._deadline = (world.t_mono + self._turn_step / max(self.rate_dps, 1e-3)
                           + self.cfg.skills.rotation_timeout_pad_s)
         self._enter(FacePhase.SLEWING, world)
@@ -376,7 +474,7 @@ class FaceTarget(HoldingSkill):
         # the heading is steady: an earlier version threw away every sighting
         # of this window and then failed for want of sightings.
         self._enter(FacePhase.MEASURE, world)
-        self._settle_until = world.t_mono + self.cfg.skills.leg_settle_s
+        self._settle_until = world.t_mono + self.turn_settle_s
         if self.lock is not None:
             # Out of sight for the length of the turn is not being lost.
             self.lock.t_last_seen = world.t_mono

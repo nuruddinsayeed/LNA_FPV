@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-Read an autopilot `.bin` log and say why a aircraft climbed suddenly or climed to high argure arming.
+Read an autopilot `.bin` log and say why the aircraft climbed.
 
     python tools/bin_vertical.py flight.bin
 

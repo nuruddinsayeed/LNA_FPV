@@ -29,6 +29,7 @@ import math
 import time
 from typing import Any, Dict, List, Optional
 
+from . import position as position_mod
 from .config import Config
 from .interfaces.vehicle import (FlightError, LinkLost, MavlinkVehicle,
                                  PilotTakeover)
@@ -36,6 +37,7 @@ from .recording.recorder import FlightRecorder
 from .safety.arbiter import Arbiter, AbortRequested, SetpointRequest
 from .safety.landing import LandingController
 from .skills.base import Skill, SkillResult, SkillStatus
+from .skills.settle import Settle
 from .world.state import WorldState
 
 
@@ -69,6 +71,10 @@ class Executor:
         self.recorder.note("link budget reported")
 
         self.vehicle.connect()
+        # 0.41.1: which sensor the position comes from decides which rules
+        # apply, and which streams are needed (GPS_RAW_INT for GPS), so it
+        # is settled before the streams are configured.
+        self.resolve_position_source()
         self.vehicle.configure_streams()
 
         deadline = time.monotonic() + 3.0
@@ -90,6 +96,43 @@ class Executor:
         if self.cfg.preflight.enabled:
             self._link_check()
 
+    # ─────────────────────── position source (0.41.1) ─────────────
+
+    def resolve_position_source(self) -> str:
+        """
+        Read the autopilot's EKF source set and settle cfg.position.source
+        (auto -> flow / vio / gps). An explicit choice the parameters
+        contradict is refused here, on the ground. Logged as an event.
+        """
+        selected = self.cfg.position.source
+        try:
+            params = self.vehicle.read_params(list(position_mod.PARAMS))
+        except Exception as e:                      # noqa: BLE001
+            params = {}
+            self._say(f"  could not read parameters: {e}")
+        src, why, ok = position_mod.resolve(selected, params)
+        notes = position_mod.advice(src, params) if ok and src else []
+        self.recorder.event("position_source", {
+            "selected": selected, "resolved": src, "ok": ok, "why": why,
+            "params": {k: v for k, v in params.items()}, "notes": notes})
+        self._say(f"\nPosition source: {why}")
+        for n in notes:
+            self._say(f"  NOTE: {n}")
+        if not ok or src is None:
+            raise FlightError(f"position source: {why}")
+        self.cfg.position.source = src
+        self.position_params = params
+        return src
+
+    def _ground_checks(self, samples: List[tuple]) -> List[str]:
+        """
+        On the ground, before arming (0.41.1): the EKF height must be near
+        zero and the horizontal position must stand still. 12 Dec 12:18
+        took off with the EKF reading 0.59 m on the ground, after a crash
+        and no power cycle. GPS: the fix too.
+        """
+        return ground_problems(self.cfg, samples, self.vehicle.get_state())
+
     def _link_check(self) -> None:
         from pymavlink import mavutil
 
@@ -99,8 +142,11 @@ class Executor:
             self.vehicle.msg_counts[k] = 0
 
         t0 = time.monotonic()
+        ground: List[tuple] = []
         while time.monotonic() - t0 < c.window_s:
-            self.vehicle.poll()
+            w = self.vehicle.poll()
+            if w.pose is not None:
+                ground.append((w.pose.x, w.pose.y, w.pose.alt_m))
             time.sleep(0.02)
         window = time.monotonic() - t0
 
@@ -145,6 +191,17 @@ class Executor:
                             f"{c.max_command_rtt_s}s")
         if hb_hz < c.min_heartbeat_hz:
             problems.append(f"heartbeat only {hb_hz:.1f} Hz")
+        gp = self._ground_checks(ground)
+        batt = battery_check(self.cfg, self.vehicle.get_state())
+        self.recorder.event("ground_checks", {
+            "source": self.cfg.position.source, "problems": gp,
+            "samples": len(ground), "battery": batt,
+            **ground_summary(ground)})
+        problems.extend(gp)
+        if batt.get("problem"):
+            problems.append(batt["problem"])
+        elif batt.get("warning"):
+            self._say("  WARNING: " + batt["warning"])
 
         if ess == 0:
             # Not fatal, but say so: it is the best touchdown signal we have.
@@ -155,8 +212,13 @@ class Executor:
         if problems:
             for p in problems:
                 self._say("  FAIL: " + p)
-            raise FlightError("Link quality insufficient for guided flight.")
-        self._say("  Link OK.")
+            # 0.41.2: say whose refusal it is. The autopilot would arm; this
+            # stack will not ask it to (12 Dec 17:45: "the drone is not
+            # arming at all").
+            raise FlightError("Not taking off -- drone_agent's check before "
+                              "arming, not the autopilot's: "
+                              + "; ".join(problems))
+        self._say("  Link and estimate OK.")
 
     # ═══════════════════════════ handover ════════════════════════
 
@@ -178,6 +240,7 @@ class Executor:
             self._launch_guided(takeoff_height_m)
 
         world = self.vehicle.poll()
+        t_airborne = world.t_mono
         if world.pose is not None:
             self.arbiter.set_origin(world.pose.x, world.pose.y, world.pose.z)
             self.recorder.event("origin_captured", {
@@ -185,6 +248,118 @@ class Executor:
                 "z": round(world.pose.z, 3),
                 "yaw_deg": round(world.pose.yaw_deg, 1)})
         self._report_rf_vs_ekf(world)
+        # 0.41.3: hold, settle, and only then the speed limits. Under the
+        # autopilot's own speed limit a hold without a heading keeps its
+        # heading, and keeps it through an EKF yaw re-alignment; under
+        # 0.2 m/s it does neither (see skills/settle.py).
+        self._hold_after_takeoff(world)
+        self._settle(t_airborne)
+        self._limit_speed(self.vehicle.poll())
+
+    def _settle(self, t_airborne: float) -> None:
+        """
+        0.41.3: hold where the climb ended until the heading is steady and
+        the EKF has re-aligned its yaw, before the speed limits and before
+        the first step of the plan turns anything (skills/settle.py).
+        post_takeoff_settle_s per position source: flow 3 s, VIO 1.5 s,
+        GPS 2 s, counted from the end of the climb. An abort here lands
+        like any other; a settle that runs out of time only says so.
+        """
+        src = position_mod.effective(self.cfg)
+        settle_s = self._settle_s()
+        if settle_s <= 0:
+            return
+        res = self.run_skill(Settle(self.cfg, settle_s=settle_s,
+                                    t_airborne=t_airborne, source=src))
+        detail = dict(res.detail or {})
+        self.recorder.event("settled", {"status": res.status.value,
+                                        "reason": res.reason, **detail})
+        if res.status is SkillStatus.ABORTED:
+            raise FlightError(f"while settling after take-off: {res.reason}")
+        if res.status is SkillStatus.FAILED:
+            self._say(f"  NOTE: settling after take-off did not run "
+                      f"({res.reason}); going on")
+        elif not detail.get("settled", True):
+            self._say(f"  NOTE: {res.reason}")
+
+    def _hold_after_takeoff(self, world: WorldState) -> None:
+        """
+        Hold where the climb ended, which puts GUIDED into position
+        control. The speed limits come after it (ArduCopter resets them to
+        WPNAV_* on entering position control), and in 0.41.3 after the
+        settle too. The history of its heading is _limit_speed's docstring.
+        """
+        s = self.cfg.skills
+        if not (s.max_speed_xy_mps or s.max_speed_up_mps
+                or s.max_speed_down_mps or self._settle_s() > 0):
+            return
+        if world is None or world.pose is None:
+            return
+        try:
+            self.arbiter.submit(SetpointRequest.position(
+                world.pose.x, world.pose.y, world.pose.z, None,
+                "hold after takeoff", immediate=True, free_heading=True),
+                world)
+        except AbortRequested as e:
+            raise FlightError(f"after takeoff: {e.reason}")
+
+    def _settle_s(self) -> float:
+        src = position_mod.effective(self.cfg)
+        return float((self.cfg.skills.post_takeoff_settle_s or {})
+                     .get(src, 0.0))
+
+    def _limit_speed(self, world: WorldState) -> None:
+        """
+        0.41.1: hold where the takeoff ended, which puts GUIDED into
+        position control, and then set its speed limits. ArduCopter resets
+        them to WPNAV_* on entering position control, so the hold goes
+        first. Until 0.41.1 nothing set them: 12 Dec the 3.5in took 0.2 m
+        sub-steps at up to 0.7 m/s.
+
+        0.41.2: the hold carries NO heading. The EKF re-aligns its yaw just
+        after take-off on the 2.2in ("ground mag anomaly, yaw re-aligned",
+        every flight on 12 Dec, 13 to 30 deg). A heading commanded before
+        that is a different direction after it. 12 Dec 17:36 the autopilot
+        turned toward the stale heading, then swung 68 deg the wrong way at
+        about 50 deg/s when the search's first yaw command came, and drifted
+        0.3 m. No version before 0.41.1 commanded a heading here.
+
+        0.41.3: but under the 0.2 m/s limit a hold without a heading
+        points the nose along every centimetre of correction (WP_YAW_
+        BEHAVIOR at its default): 18-29 deg before the first turn, 13 Dec,
+        12 of 12 flights. So the hold (now _hold_after_takeoff) goes out
+        without a heading, marked so, the settle holds it, and the limits
+        come here, after both. From here on the arbiter gives every
+        position target a heading (skills.position_targets_hold_heading).
+        """
+        s = self.cfg.skills
+        if not (s.max_speed_xy_mps or s.max_speed_up_mps
+                or s.max_speed_down_mps):
+            return
+        if world is not None and world.pose is not None:
+            # Under the limit a hold without a heading would turn the nose,
+            # so the hold the settle left gets one before the limit lands.
+            # The yaw re-alignment is behind us by now (the settle waits
+            # for it), so a heading given here stays right.
+            try:
+                self.arbiter.submit(SetpointRequest.position(
+                    world.pose.x, world.pose.y, world.pose.z, None,
+                    "hold before the speed limits", immediate=True), world)
+            except AbortRequested as e:
+                raise FlightError(f"after takeoff: {e.reason}")
+        res = self.vehicle.set_speed_limits(
+            s.max_speed_xy_mps, s.max_speed_up_mps, s.max_speed_down_mps,
+            wait=True)
+        self.recorder.event("speed_limits", {"after": "takeoff", **res})
+        refused = [k for k, v in res.items()
+                   if v.get("result") not in (0, "sent")]
+        if refused:
+            self._say(f"  NOTE: speed limits {refused} not accepted "
+                      f"({res}); the autopilot's WPNAV_* speeds apply")
+        else:
+            self._say(f"  speed limits: {s.max_speed_xy_mps:.2f} m/s "
+                      f"horizontal, {s.max_speed_up_mps:.2f} up, "
+                      f"{s.max_speed_down_mps:.2f} down")
 
     def _launch_guided(self, takeoff_height_m: Optional[float]) -> None:
         height = (takeoff_height_m if takeoff_height_m is not None
@@ -193,6 +368,8 @@ class Executor:
                   "aborts the script and returns control immediately. <<<\n")
         self.recorder.event("launch_begin", {"mode": "guided_auto_takeoff",
                                              "height_m": height})
+        if hasattr(self.vehicle, "mark_texts_delivered"):
+            self.vehicle.mark_texts_delivered()
         self.vehicle.set_mode("GUIDED")
         self.vehicle.arm()
         self.vehicle.takeoff(height)
@@ -449,6 +626,16 @@ class Executor:
         self._say(f"\n--- {skill.name} ---")
         skill.start(world)
         t_prev = world.t_mono
+        s = self.cfg.skills
+        if (getattr(skill, "translates", False)
+                and hasattr(self.vehicle, "set_speed_limits")
+                and (s.max_speed_xy_mps or s.max_speed_down_mps)):
+            # Belt and braces: anything that re-entered position control
+            # since takeoff has reset them. Not waited for.
+            res = self.vehicle.set_speed_limits(
+                s.max_speed_xy_mps, s.max_speed_up_mps,
+                s.max_speed_down_mps, wait=False)
+            self.recorder.event("speed_limits", {"after": skill.name, **res})
 
         try:
             while True:
@@ -477,6 +664,9 @@ class Executor:
                     arbiter_actions=decision.actions,
                     blocked=decision.blocked,
                     arbiter_counters=dict(self.arbiter.counters))
+
+                if hasattr(self.vehicle, "mark_texts_delivered"):
+                    self.vehicle.mark_texts_delivered()
 
                 if decision.intervened:
                     self._say(f"  [ARB] {', '.join(decision.actions) or 'blocked'}")
@@ -507,6 +697,13 @@ class Executor:
                   f"{': ' + result.reason if result.reason else ''}")
         if result.metrics:
             self._say(f"  metrics: {result.metrics}")
+            warn = result.metrics.get("camera_tilt_warning")
+            if warn:
+                self._say(f"  [CAMERA] {warn}")
+                self.recorder.event("camera_tilt_warning", {
+                    "skill": skill.name, "text": warn,
+                    "measured_deg": result.metrics.get(
+                        "camera_elevation_error_deg")})
         return result
 
     # ═══════════════════════════ helpers ═════════════════════════
@@ -558,3 +755,99 @@ class Executor:
             "fwd_floor_gated": self.vehicle.rf.fwd_gated,
             "airborne_at_exit": self.landing.airborne,
         }
+
+
+# ─────────────────── ground checks (0.41.1), pure ────────────────────
+
+def ground_summary(samples: List[tuple]) -> Dict[str, Any]:
+    """Spread and mean of the EKF samples taken on the ground."""
+    if not samples:
+        return {}
+    xs = [p[0] for p in samples]
+    ys = [p[1] for p in samples]
+    alts = [p[2] for p in samples]
+    return {"alt_m": round(sum(alts) / len(alts), 3),
+            "drift_m": round(math.hypot(max(xs) - min(xs),
+                                        max(ys) - min(ys)), 3)}
+
+
+def battery_check(cfg: Config, world: Optional[WorldState]) -> Dict[str, Any]:
+    """0.41.1: the pack before take-off, per cell. A problem (do not take
+    off) below preflight.battery_min_cell_v, a warning below
+    battery_warn_cell_v. Nothing when the autopilot reports no voltage."""
+    c = cfg.preflight
+    v = getattr(world, "battery_v", None) if world is not None else None
+    if not v or v < 1.0 or c.battery_min_cell_v <= 0:
+        return {"v": v}
+    cells = int(c.battery_cells or 0)
+    guessed = cells <= 0
+    if guessed:
+        cells = max(1, int(round(v / 3.9)))
+        if v / cells > 4.45:            # nothing charges a cell that far
+            cells += 1
+    per = v / cells
+    out: Dict[str, Any] = {"v": round(v, 2), "cells": cells,
+                           "cells_guessed": guessed,
+                           "cell_v": round(per, 3)}
+    how = (f"{cells} cells{' assumed from the voltage' if guessed else ''}")
+    if per < c.battery_min_cell_v:
+        out["problem"] = (
+            f"the battery reads {v:.2f} V, {math.floor(per * 100) / 100:.2f} V a cell ({how}); "
+            f"needs {c.battery_min_cell_v:.2f}. A pack this low reaches the "
+            f"autopilot's low and critical warnings within a minute of "
+            f"hovering: charge it or fit a full one"
+            + (" (or say --battery-cells if the count is wrong)"
+               if guessed else ""))
+    elif per < c.battery_warn_cell_v:
+        out["warning"] = (
+            f"the battery reads {v:.2f} V, {per:.2f} V a cell ({how}): "
+            f"expect the autopilot's low-battery warning in flight")
+    return out
+
+
+def ground_problems(cfg: Config, samples: List[tuple],
+                    world: Optional[WorldState] = None) -> List[str]:
+    """
+    Why the aircraft should not take off, from EKF samples (x, y, alt) taken
+    standing still on the ground, and the latest state (for GPS). Empty when
+    nothing is wrong.
+    """
+    from .position import GPS, effective, per_source
+    pc = cfg.position
+    out: List[str] = []
+    if samples:
+        g = ground_summary(samples)
+        if abs(g["alt_m"]) > pc.ground_alt_max_m:
+            rf = getattr(world, "rngfnd_down_raw_m", None) if world else None
+            out.append(
+                f"the flight controller's height estimate reads "
+                f"{g['alt_m']:.2f} m with the aircraft on the ground"
+                + (f" (its rangefinder reads {rf:.2f} m)" if rf is not None
+                   else "")
+                + f"; the limit is {pc.ground_alt_max_m:.2f} m. This is what "
+                f"is left after a crash, or after the aircraft was carried "
+                f"or moved with the flight controller on: the rangefinder "
+                f"cannot see the floor from this close, so the estimate keeps "
+                f"the last height it saw. Unplug the battery, plug it back "
+                f"in, leave the aircraft still on the floor for 20 s, and "
+                f"start again")
+        lim = per_source(pc.ground_drift_max_m, cfg, 0.15)
+        if g["drift_m"] > lim:
+            out.append(
+                f"the position estimate moved {g['drift_m']:.2f} m with the "
+                f"aircraft standing still (limit {lim:.2f} m)")
+    if effective(cfg) == GPS:
+        if world is None or world.gps_fix is None:
+            out.append("position source GPS, but no GPS_RAW_INT arrived")
+        else:
+            if world.gps_fix < pc.gps_min_fix:
+                out.append(f"GPS fix type {world.gps_fix}; needs "
+                           f"{pc.gps_min_fix} (3D) or better")
+            if (world.gps_sats or 0) < pc.gps_min_sats:
+                out.append(f"{world.gps_sats} satellites; needs "
+                           f"{pc.gps_min_sats}")
+            if world.gps_hacc_m is not None \
+                    and world.gps_hacc_m > pc.gps_max_hacc_m:
+                out.append(f"GPS horizontal accuracy {world.gps_hacc_m:.1f} "
+                           f"m; needs {pc.gps_max_hacc_m:.1f} m or better")
+    return out

@@ -49,6 +49,91 @@ APPROACH_S = 30.0
 # for the longer instructions.
 DEFAULT_MAX_TOKENS = 4096
 
+# 0.42: what the camera may be asked to look for.
+#
+# Until 0.42 the dashboard gave the planner a fixed list (person, chair) and
+# the model could plan for nothing else. The detector is open-vocabulary
+# (YOLOE takes its class list as text), and since 0.41 the approach measures
+# an object's edges instead of assuming its height, so that list was the
+# only thing in the way. Now the camera always looks for a few things that
+# stand about in rooms (ALWAYS_LOOK_FOR: obstacles for move, and targets
+# like any other), and a plan adds whatever its steps name. A fixed list is
+# still there for whoever wants the old behaviour: Planner(classes=...).
+#
+# A name has to be something the detector can be given: English, lowercase
+# letters, one to three words. Two names for one kind of object would split
+# what the detector sees between them -- each box takes whichever name
+# scores higher, frame by frame, so the track of either flickers -- which
+# is why a target that is another word for something the camera already
+# looks for ("human", "office chair", "chairs") goes back to the model with
+# the name to use. So does a word that could be anything ("object").
+ALWAYS_LOOK_FOR = ("person", "chair")
+NAME_MAX_CHARS = 30
+_NAME_RE = re.compile(r"[a-z]+(?:[ -][a-z]+){0,2}")
+SAME_KIND: Dict[str, Tuple[str, ...]] = {
+    "person": ("human", "humans", "people", "persons", "man", "men", "woman",
+               "women", "boy", "girl", "child", "children", "kid", "kids",
+               "guy", "lady", "adult", "someone", "somebody", "pedestrian",
+               "individual", "me", "user", "operator", "pilot"),
+    "chair": ("seat", "seats", "armchair", "armchairs"),
+}
+VAGUE_NAMES = ("object", "objects", "thing", "things", "something",
+               "anything", "item", "items", "stuff", "target", "targets",
+               "obstacle", "obstacles")
+
+
+def parse_names(text: Optional[str]) -> List[str]:
+    """A comma-separated class list as the detector gets it: lowercase,
+    stripped, each once, in order."""
+    out: List[str] = []
+    for c in (text or "").split(","):
+        c = " ".join(c.strip().lower().split())
+        if c and c not in out:
+            out.append(c)
+    return out
+
+
+def detector_classes(always: Any, targets: Any) -> List[str]:
+    """What the detector is given for a plan: what it always looks for,
+    then the plan's targets, each once, in that order."""
+    out: List[str] = []
+    for c in list(always or []) + list(targets or []):
+        if c and c not in out:
+            out.append(c)
+    return out
+
+
+def _words(name: str) -> List[str]:
+    return [w for w in re.split(r"[ -]", name) if w]
+
+
+def check_name(name: str, always: Any = ()) -> Optional[str]:
+    """Why `name` cannot go to the detector as it stands, or None. For
+    open-vocabulary plans; a fixed class list is checked by membership."""
+    if len(name) > NAME_MAX_CHARS or not _NAME_RE.fullmatch(name):
+        return (f"{name!r} cannot be given to the camera: name the object "
+                f"in English, in one to three lowercase words, letters "
+                f"only, for example 'backpack' or 'traffic cone'")
+    if name in VAGUE_NAMES:
+        return (f"{name!r} could be anything: name the kind of object, for "
+                f"example 'backpack'")
+    always = list(always or [])
+    if name in always:
+        return None
+    head = _words(name)[-1]
+    for w in always:
+        wh = (_words(w) or [w])[-1]
+        if name in SAME_KIND.get(w, ()) or head in (wh, wh + "s", wh + "es"):
+            return (f"use {w!r}, not {name!r}: the camera always looks for "
+                    f"{w}, and two names for one kind of object split what "
+                    f"it sees between them")
+    return None
+
+
+def _and(items: List[str]) -> str:
+    return (", ".join(items[:-1]) + " and " + items[-1]
+            if len(items) > 1 else "".join(items))
+
 
 class LLMError(Exception):
     """The model could not be reached or did not answer."""
@@ -80,6 +165,9 @@ class PlanResult:
     raw: List[str] = field(default_factory=list)
     finish: List[Optional[str]] = field(default_factory=list)
     cut_off: bool = False
+    # 0.42: what the camera could be asked for: {"only": [...]} for a fixed
+    # list, {"always": [...]} when the plan may name any object.
+    camera: Dict[str, Any] = field(default_factory=dict)
 
     @property
     def flyable(self) -> bool:
@@ -103,7 +191,7 @@ class PlanResult:
                 "latency_s": round(self.latency_s, 3), "model": self.model,
                 "est_duration_s": round(estimate_s(self.steps), 1),
                 "cut_off": self.cut_off, "finish": self.finish,
-                "raw": self.raw}
+                "camera": self.camera, "raw": self.raw}
 
 
 def estimate_s(steps: List[Step]) -> float:
@@ -195,17 +283,53 @@ def check_order(steps: List[Step]) -> List[str]:
                     f"already roughly ahead, and a search stops with it "
                     f"30-50 deg off the nose; put a face_target with "
                     f"target_class {tc!r} directly before it")
+    errs.extend(check_blind_moves(steps))
+    return errs
+
+
+def check_blind_moves(steps: List[Step]) -> List[str]:
+    """
+    0.41.1: a forward move after a face_target flies blind at the object
+    that was faced. 12 Dec 12:25: "go 2m closer to it" became two 1 m moves
+    toward a chair 2.3 m away, and the aircraft flew into it. approach is
+    the skill for getting closer to something: it measures the distance
+    before every step and stops at a standoff. A move sideways or backward
+    stays allowed, as does a forward move with nothing faced.
+    """
+    errs: List[str] = []
+    facing: Optional[str] = None
+    for i, s in enumerate(steps):
+        if s.skill == "face_target":
+            facing = s.params.get("target_class") or facing or "target"
+        elif s.skill == "rotate_search":
+            # A search for something stops with it in view: as blind a
+            # heading for a forward move as a face_target's.
+            facing = s.params.get("target_class") or None
+        elif s.skill == "move" and facing:
+            fwd = float(s.params.get("forward_m") or 0.0)
+            if fwd > 0.05:
+                errs.append(
+                    f"step {i + 1}: move flies blind toward the {facing} "
+                    f"the plan has just faced: it cannot see how far away "
+                    f"the {facing} is or stop near it. To get closer to the "
+                    f"{facing}, use approach with target_class {facing!r} "
+                    f"and standoff_m (how far from the {facing} to stop); "
+                    f"approach measures the distance before every step")
     return errs
 
 
 def validate_plan(obj: Any, catalogue: Dict[str, Any], alt_max_m: float,
-                  classes: Optional[List[str]] = None
+                  classes: Optional[List[str]] = None,
+                  always: Optional[List[str]] = None
                   ) -> Tuple[List[Step], List[str]]:
     """
     Everything the model said, checked. Returns (steps, errors); the plan is
     usable only when errors is empty. Nothing is corrected silently: a value
     out of range is an error for the model to fix, not something to clamp,
     because a clamped plan is no longer the plan the operator was shown.
+
+    classes is a fixed list the camera can look for (nothing else); without
+    it any object may be named, checked by check_name against `always`.
     """
     errs: List[str] = []
     if not isinstance(obj, dict):
@@ -266,6 +390,10 @@ def validate_plan(obj: Any, catalogue: Dict[str, Any], alt_max_m: float,
         if tc and classes and tc not in classes:
             errs.append(f"step {i}: the camera is not looking for {tc!r}; "
                         f"it can look for {classes}")
+        elif tc and not classes:
+            bad = check_name(tc, always or ())
+            if bad:
+                errs.append(f"step {i}: {bad}")
         if name == "move":
             d = math.hypot(float(clean.get("forward_m") or 0.0),
                            float(clean.get("right_m") or 0.0))
@@ -363,11 +491,19 @@ def _standoff_floor(catalogue: Dict[str, Any]) -> Any:
 
 
 def system_prompt(catalogue: Dict[str, Any], alt_max_m: float,
-                  classes: Optional[List[str]] = None) -> str:
-    cam = (f"The camera can look for: {', '.join(classes)}. Nothing else."
-           if classes else
-           "The camera can look for an object named by one short English "
-           "noun, for example person or chair.")
+                  classes: Optional[List[str]] = None,
+                  always: Optional[List[str]] = None) -> str:
+    if classes:
+        cam = f"The camera can look for: {', '.join(classes)}. Nothing else."
+    else:
+        # 0.42: any object. Before, this read "an object named by one short
+        # English noun, for example person or chair".
+        cam = ("The camera can look for an object of any kind, named in "
+               "English in one to three lowercase words, singular, for "
+               "example person, chair, backpack or traffic cone.")
+        if always:
+            cam += (" Always use "
+                    + _and([f"{w} for any {w}" for w in always]) + ".")
     return f"""You plan flights for a small indoor quadcopter. You do not fly it. You choose steps from a fixed list of skills; a separate flight program runs them and enforces every safety limit.
 
 Before your first step the drone takes off by itself to about 0.8 m. After your last step it lands by itself. Never add steps for takeoff or landing.
@@ -486,15 +622,26 @@ class ScriptedLLM:
 # ──────────────────────────── planner ────────────────────────────
 
 class Planner:
+    """classes: a fixed list, and the plan may name nothing else (as before
+    0.42). Without it (0.42) the plan may name any object, and `always` is
+    what the camera looks for anyway, which the plan must call by those
+    names (ALWAYS_LOOK_FOR in run_mission and the dashboard)."""
+
     def __init__(self, llm: Any, catalogue: Dict[str, Any], alt_max_m: float,
-                 classes: Optional[List[str]] = None) -> None:
+                 classes: Optional[List[str]] = None,
+                 always: Optional[List[str]] = None) -> None:
         self.llm, self.catalogue = llm, catalogue
         self.alt_max_m, self.classes = alt_max_m, classes
-        self.system = system_prompt(catalogue, alt_max_m, classes)
+        self.always = [] if classes else list(always or [])
+        self.system = system_prompt(catalogue, alt_max_m, classes,
+                                    self.always)
+        self.camera = ({"only": list(classes)} if classes
+                       else {"always": list(self.always)})
 
     def plan(self, instruction: str) -> PlanResult:
         res = PlanResult(instruction=instruction,
-                         model=getattr(self.llm, "model", "?"))
+                         model=getattr(self.llm, "model", "?"),
+                         camera=dict(self.camera))
         messages = [{"role": "system", "content": self.system},
                     {"role": "user", "content": f"Instruction: {instruction}"}]
         t0 = time.monotonic()
@@ -507,7 +654,8 @@ class Planner:
             try:
                 obj = extract_json(reply)
                 steps, errs = validate_plan(obj, self.catalogue,
-                                            self.alt_max_m, self.classes)
+                                            self.alt_max_m, self.classes,
+                                            self.always)
             except ValueError as e:
                 obj, steps, errs = None, [], [str(e)]
             if errs and finish == "length":

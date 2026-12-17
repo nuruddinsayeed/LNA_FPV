@@ -89,7 +89,7 @@ def enum(p: Dict[str, float], key: str, table: Dict[int, str]) -> str:
 
 
 def check(p: Dict[str, float], cfg: Config, source_system: int,
-          forward_rf: bool) -> Report:
+          forward_rf: bool, position_source: str = "auto") -> Report:
     r = Report()
     g = p.get
 
@@ -136,14 +136,79 @@ def check(p: Dict[str, float], cfg: Config, source_system: int,
           f"VELXY={enum(p, 'EK3_SRC1_VELXY', VELXY)}  "
           f"POSZ={enum(p, 'EK3_SRC1_POSZ', POSZ)}  "
           f"YAW={enum(p, 'EK3_SRC1_YAW', YAW)}")
-    if g("EK3_SRC1_VELXY") != 5:
-        r.add(BLOCK, "optical flow",
-              "EK3_SRC1_VELXY is not 5 (OpticalFlow): there is no horizontal "
-              "velocity source for GPS-denied flight, so GUIDED position "
-              "targets have nothing to track")
-    if g("FLOW_TYPE", 0) == 0:
-        r.add(BLOCK, "optical flow", "FLOW_TYPE=0: no flow sensor configured")
-    if g("EK3_SRC1_POSXY", 0) != 0 and g("GPS1_TYPE", 0) == 0:
+    # 0.41.1: which position source, and what each needs. Until 0.41.1
+    # anything but optical flow was a BLOCK; on 2026-12-12 the 3.5in flew
+    # a MicoVIO (ExternalNav).
+    from drone_agent import position as pos
+    found, said = pos.detect({k: g(k) for k in ("EK3_SRC1_POSXY",
+                                                "EK3_SRC1_VELXY")})
+    want = (position_source or "auto").lower()
+    source = found if want == "auto" else want
+    if want != "auto" and found is not None and found != want:
+        r.add(BLOCK, "position source",
+              f"--position-source {want}, but {said} is "
+              f"{pos.NAMES[found]}: run_mission.py refuses this combination "
+              f"before arming")
+    if source is None:
+        r.add(BLOCK, "position source",
+              f"{said}: run_mission.py --position-source auto refuses to "
+              f"fly. Pass --position-source flow, vio or gps to check "
+              f"against one")
+    elif source == pos.FLOW:
+        r.add(INFO, "position source", f"optical flow ({said})")
+        if g("EK3_SRC1_VELXY") != 5:
+            r.add(BLOCK, "optical flow",
+                  "EK3_SRC1_VELXY is not 5 (OpticalFlow): there is no "
+                  "horizontal velocity source for GPS-denied flight, so "
+                  "GUIDED position targets have nothing to track")
+        if g("FLOW_TYPE", 0) == 0:
+            r.add(BLOCK, "optical flow",
+                  "FLOW_TYPE=0: no flow sensor configured")
+    elif source == pos.VIO:
+        r.add(INFO, "position source", f"VIO / ExternalNav ({said})")
+        if g("VISO_TYPE", 0) == 0:
+            r.add(BLOCK, "VIO", "VISO_TYPE=0: no visual odometry configured, "
+                                "yet the EKF sources say ExternalNav")
+        if all((g(k, 0) or 0) == 0 for k in ("VISO_POS_X", "VISO_POS_Y",
+                                              "VISO_POS_Z")):
+            r.add(WARN, "VIO",
+                  "VISO_POS_X/Y/Z are all 0: the module is assumed to sit at "
+                  "the centre of rotation. MicoAir: wrong or missing offsets "
+                  "cause drift and circling during in-place rotation")
+        r.add(INFO, "VIO",
+              "On 2026-12-12 the VIO reported 1.4-3 times less horizontal "
+              "travel than the camera saw. Before flying it near anything, "
+              "carry the aircraft 2 m along a tape at flight height and read "
+              "the position: it should say 2.00 m within a few cm")
+    elif source == pos.GPS:
+        r.add(INFO, "position source", f"GPS ({said})")
+        if g("GPS1_TYPE", 0) == 0:
+            r.add(BLOCK, "GPS", "GPS1_TYPE=0: no GPS configured")
+    if source in (pos.VIO, pos.FLOW) and g("EK3_SRC1_POSZ") == 2:
+        r.add(WARN, "height over furniture",
+              "EK3_SRC1_POSZ=2 (RangeFinder): over a chair, table or bed the "
+              "EKF height drops and the autopilot climbs. On 2026-12-12 that "
+              "climb, over a chair seat, put the 3.5in into the chair back. "
+              "The stack stops a step when the floor rises; it cannot stop "
+              "the climb")
+    wp = g("WPNAV_SPEED")
+    if wp is not None and wp > 50:
+        r.add(WARN, "speed",
+              f"WPNAV_SPEED={wp:g} cm/s: GUIDED position targets are flown up "
+              f"to that unless run_mission.py's speed limit command (0.41.1) "
+              f"is accepted. Setting it to 25-30 makes that true without the "
+              f"command")
+    wyb = g("WP_YAW_BEHAVIOR")
+    if wyb is not None and int(wyb) != 0:
+        r.add(WARN, "yaw behaviour",
+              f"WP_YAW_BEHAVIOR={int(wyb)}: a GUIDED position target sent "
+              f"without a heading turns the nose toward the direction of "
+              f"travel, and at a 0.2 m/s speed limit a centimetre's "
+              f"correction is travel (13 Dec 2026: 18-29 deg on every "
+              f"take-off). drone_agent sends a heading with every position "
+              f"target since 0.41.3; 0 (never change yaw) makes the "
+              f"autopilot do the same for anything that does not")
+    if g("EK3_SRC1_POSXY", 0) not in (0, 6) and g("GPS1_TYPE", 0) == 0:
         r.add(WARN, "position source",
               "EK3_SRC1_POSXY expects a source that GPS1_TYPE=0 does not "
               "provide")
@@ -521,6 +586,23 @@ def check(p: Dict[str, float], cfg: Config, source_system: int,
               f"throttle within this long or the autopilot auto-disarms on "
               f"the ground")
 
+    # ───────────────── the battery (0.41.1) ───────────────────────────
+    # 12 Dec, the 2.2in: the autopilot said "Battery Failsafe" in seven
+    # flights of thirteen, "critical" in two, and the flights went on.
+    if g("BATT_MONITOR") is not None and int(g("BATT_MONITOR")) == 0:
+        r.add(WARN, "BATT_MONITOR",
+              "BATT_MONITOR=0: no battery voltage, so drone_agent's take-off "
+              "check cannot see the pack and the autopilot cannot warn")
+    for key, what in (("BATT_FS_LOW_ACT", "low"),
+                      ("BATT_FS_CRT_ACT", "critical")):
+        if g(key) is not None and int(g(key)) == 0:
+            r.add(WARN if what == "critical" else INFO, key,
+                  f"{key}=0: the autopilot only says so at a {what} "
+                  f"battery. drone_agent 0.41.1 lands on the critical "
+                  f"message, but nothing does when drone_agent is not "
+                  f"running; 1 (Land) is the usual"
+                  + ("" if what == "critical" else " for critical"))
+
     return r
 
 
@@ -531,6 +613,11 @@ def main() -> int:
     ap.add_argument("param_file")
     ap.add_argument("--forward-rf", action="store_true",
                     help="also check the forward MT-15")
+    ap.add_argument("--position-source", default="auto",
+                    choices=["auto", "flow", "vio", "gps"],
+                    help="check against this position source (default: the "
+                         "one the file's EK3_SRC1 parameters name), as "
+                         "run_mission.py --position-source would")
     ap.add_argument("--source-system", type=int,
                     help="override the stack's MAVLink source system")
     ap.add_argument("--alt-max", type=float,
@@ -561,7 +648,7 @@ def main() -> int:
           f"ceiling={cfg.envelope.ceiling_m:g} m, "
           f"fence={cfg.envelope.fence_radius_m:g} m, source_system={src}\n")
 
-    r = check(p, cfg, src, args.forward_rf)
+    r = check(p, cfg, src, args.forward_rf, args.position_source)
     r.show()
     c = r.counts()
     print(f"\n{c[BLOCK]} BLOCK, {c[WARN]} WARN, {c[INFO]} INFO")

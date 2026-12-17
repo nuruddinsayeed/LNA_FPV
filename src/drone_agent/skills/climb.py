@@ -13,9 +13,12 @@ Use this for altitude changes once airborne and in GUIDED.
 
 from __future__ import annotations
 
+import math
+
 from typing import Any, Optional
 
 from ..config import Config
+from ..motion import motion
 from ..safety.arbiter import SetpointRequest
 from ..world.state import WorldState
 from .base import PreconditionResult, SkillStatus, register
@@ -49,6 +52,18 @@ class ClimbTo(HoldingSkill):
         self.tolerance = tolerance_m
         self.timeout = timeout_s
         self._best_alt: Optional[float] = None
+        # 0.41.4: on flow the change goes in small steps and ends with a
+        # pause, as the approach's probe does (motion.py); elsewhere it is
+        # one target, as before.
+        self._in_steps = motion(cfg, "climb_in_steps") > 0.5
+        self._step_m = motion(cfg, "height_step_m")
+        self._step_s = motion(cfg, "height_step_s")
+        self._settle_s = motion(cfg, "height_settle_s") if self._in_steps \
+            else 0.0
+        self._z_from: Optional[float] = None
+        self._t_begin: Optional[float] = None
+        self._t_inside: Optional[float] = None
+        self._sub_sent = 0
 
     def check_preconditions(self, world: WorldState) -> PreconditionResult:
         base = self.base_preconditions(world)
@@ -68,6 +83,9 @@ class ClimbTo(HoldingSkill):
     def on_start(self, world: WorldState) -> None:
         self.capture_hold(world)
         self.metrics["target_alt_m"] = self.target_alt
+        if self.hold is not None:
+            self._z_from = self.hold[2]
+        self._t_begin = world.t_mono
 
     def tick(self, world: WorldState, dt: float) -> SkillStatus:
         self.note_tick()
@@ -83,9 +101,14 @@ class ClimbTo(HoldingSkill):
         err = self.target_alt - alt
 
         if abs(err) <= self.tolerance:
-            return self.succeed("altitude reached",
-                                altitude_m=round(alt, 3),
-                                source=world.altitude_source)
+            if self._t_inside is None:
+                self._t_inside = world.t_mono
+            if world.t_mono - self._t_inside >= self._settle_s:
+                return self.succeed("altitude reached",
+                                    altitude_m=round(alt, 3),
+                                    source=world.altitude_source)
+        else:
+            self._t_inside = None
 
         if self.elapsed > self.timeout:
             return self.fail("climb timed out",
@@ -93,8 +116,20 @@ class ClimbTo(HoldingSkill):
                              reached_m=round(self._best_alt or alt, 3),
                              source=world.altitude_source)
 
+        z_to = -self.target_alt
+        z_cmd, new, step = z_to, False, ""
+        if self._in_steps and self._z_from is not None \
+                and self._t_begin is not None:
+            n = max(1, math.ceil(abs(z_to - self._z_from) / self._step_m
+                                 - 1e-9))
+            k = min(n, int((world.t_mono - self._t_begin) // self._step_s)
+                    + 1)
+            z_cmd = self._z_from + (z_to - self._z_from) * k / n
+            new, self._sub_sent = k != self._sub_sent, k
+            step = f", step {k}/{n}"
         self.request = SetpointRequest.position(
-            self.hold[0], self.hold[1], -self.target_alt,
+            self.hold[0], self.hold[1], z_cmd,
             yaw_rad=self.hold_yaw,
-            reason=f"climb to {self.target_alt:.2f} m (err {err:+.2f})")
+            reason=f"climb to {self.target_alt:.2f} m (err {err:+.2f}"
+                   f"{step})", immediate=new)
         return SkillStatus.RUNNING

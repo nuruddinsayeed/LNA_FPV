@@ -30,9 +30,10 @@ from __future__ import annotations
 
 import math
 from enum import Enum
-from typing import Any, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
 from ..config import Config
+from ..motion import motion
 from ..safety.arbiter import SetpointRequest
 from ..world.state import WorldState, wrap_pi
 from .base import PreconditionResult, SkillStatus, register
@@ -79,9 +80,15 @@ class RotateSearch(HoldingSkill):
                          target_class=target_class, **params)
         s = cfg.skills
         self.total_deg = total_deg if total_deg is not None else s.yaw_total_deg
-        self.rate_dps = rate_dps if rate_dps is not None else s.yaw_rate_dps
+        # 0.41.4: the rate, the leg and the pause after it follow the
+        # position source (motion.py): on flow 15 deg/s, 30 deg legs and
+        # 2.5 s; on VIO 30 deg/s, 45 deg and 1 s.
+        self.rate_dps = (rate_dps if rate_dps is not None
+                         else motion(cfg, "yaw_rate_dps"))
         self.direction = direction if direction is not None else s.yaw_dir
-        self.leg_deg = leg_deg if leg_deg is not None else s.yaw_leg_deg
+        self.leg_deg = (leg_deg if leg_deg is not None
+                        else motion(cfg, "search_leg_deg"))
+        self.turn_settle_s = motion(cfg, "turn_settle_s")
         self.target_class = target_class
 
         self.n_legs = max(1, int(math.ceil(self.total_deg / self.leg_deg)))
@@ -100,6 +107,9 @@ class RotateSearch(HoldingSkill):
         self._last_yaw_sample: Optional[float] = None
         self._in_tol_samples = 0
         self._t_in_tol: Optional[float] = None
+        # 0.41.3: the last heading samples, for how fast it was turning
+        # when the target was seen (face_target allows for the lag).
+        self._yaw_samples: List[Tuple[float, float]] = []
 
     # ------------------------------------------------------------------
 
@@ -131,12 +141,20 @@ class RotateSearch(HoldingSkill):
             self.request = SetpointRequest.idle("no pose")
             return SkillStatus.RUNNING
 
+        y = world.pose.yaw_deg
+        if not self._yaw_samples or self._yaw_samples[-1][1] != y:
+            self._yaw_samples.append((world.t_mono, y))
+        self._yaw_samples = [(t, v) for t, v in self._yaw_samples
+                             if world.t_mono - t <= 0.6]
+
         if self.target_class and self._target_found(world):
             got = self.metrics.get("target") or {}
             # The track id is the hand-over to whatever runs next. Without
             # it the following skill has to guess which detection the
             # search meant, and in two flights of 2026-11-16 that guess
             # was a different object 87 deg away.
+            # 0.41.3: when it was seen and how fast the heading was turning
+            # then. Keys starting with "_" stay out of the planner's view.
             return self.succeed("target acquired",
                                 target_class=self.target_class,
                                 legs_completed=self.leg_index,
@@ -145,7 +163,9 @@ class RotateSearch(HoldingSkill):
                                 heading_deg=round(world.pose.yaw_deg, 1)
                                 if world.pose else None,
                                 range_m=got.get("range_m"),
-                                range_sigma_m=got.get("range_sigma_m"))
+                                range_sigma_m=got.get("range_sigma_m"),
+                                _t_acquired=round(world.t_mono, 3),
+                                _turn_rate_dps=round(self._turn_rate(), 1))
 
         handler = {
             Phase.SETTLE: self._tick_settle,
@@ -167,6 +187,16 @@ class RotateSearch(HoldingSkill):
         return world.t_mono - self._t_phase
 
     # ------------------------------------------------------------------
+
+    def _turn_rate(self) -> float:
+        """deg/s over the last 0.6 s of heading samples; 0 if fewer than
+        two."""
+        if len(self._yaw_samples) < 2:
+            return 0.0
+        (t0, y0), (t1, y1) = self._yaw_samples[0], self._yaw_samples[-1]
+        if t1 - t0 < 0.15:
+            return 0.0
+        return math.degrees(wrap_pi(math.radians(y1 - y0))) / (t1 - t0)
 
     def _tick_settle(self, world: WorldState) -> SkillStatus:
         if self.hold is None:
@@ -281,7 +311,7 @@ class RotateSearch(HoldingSkill):
         """
         self.request = self.hold_request(
             self.leg_target, f"dwell after leg {self.leg_index}")
-        if self._phase_elapsed(world) >= self.cfg.skills.leg_settle_s:
+        if self._phase_elapsed(world) >= self.turn_settle_s:
             if world.pose is not None and self.hold is not None:
                 d = world.pose.horizontal_distance_to(self.hold[0],
                                                       self.hold[1])
@@ -318,23 +348,33 @@ class RotateSearch(HoldingSkill):
     MIN_TRACK_AGE_S = 0.5
     MIN_FRAMES = 3
     MAX_RANGE_SIGMA_M = 0.6
+    # Until 0.41 a sighting stopped the sweep only if perception could also
+    # range it to MAX_RANGE_SIGMA_M. That range assumed the object's height,
+    # so a seated person's was 7-10 m +- 1-2 m (2026-12-11 17:56) and a
+    # chair's was not defined at all: the search would turn past them and
+    # stop on the NEXT person, or on nothing. From 0.41 approach measures
+    # the range itself, after the search, so the search stops on the first
+    # object of the class it sees steadily. REQUIRE_RANGE = True searches
+    # as 0.40 did.
+    REQUIRE_RANGE = False
 
     def _target_found(self, world: WorldState) -> bool:
         """
         Perception hook.
 
-        Requires a persistent track_id, a track old enough and seen in enough
-        frames to not be a flicker, and a range whose stated uncertainty is
-        small enough to act on. A bearing with no range is recorded as a
-        sighting but does NOT stop the sweep: without a range there is nothing
-        a follow or approach skill could do with it, so continuing to sweep is
-        the honest response.
+        Requires a persistent track_id and a track old enough and seen in
+        enough frames to not be a flicker. Of several at once, the one seen
+        longest -- the first found -- and of those the one nearest the
+        nose. Until 0.41 it also required a range sure enough to act on
+        (REQUIRE_RANGE); a sighting without one is still recorded, so a log
+        says what perception could and could not range.
 
         Returns False until perception fills world.objects, so the sweep runs
         to completion when no detector is attached.
         """
         if not world.objects:
             return False
+        found: List[Dict[str, Any]] = []
         for obj in world.objects:
             if obj.get("label") != self.target_class:
                 continue
@@ -352,12 +392,21 @@ class RotateSearch(HoldingSkill):
 
             if obj.get("range_m") is None:
                 self.metrics["range_missing"] = True
-                continue
-            sigma = obj.get("range_sigma_m")
-            if sigma is None or sigma > self.MAX_RANGE_SIGMA_M:
-                self.metrics["range_too_uncertain"] = sigma
-                continue
-
-            self.metrics["target"] = obj
-            return True
-        return False
+                if self.REQUIRE_RANGE:
+                    continue
+            else:
+                sigma = obj.get("range_sigma_m")
+                if sigma is None or sigma > self.MAX_RANGE_SIGMA_M:
+                    self.metrics["range_too_uncertain"] = sigma
+                    if self.REQUIRE_RANGE:
+                        continue
+            found.append(obj)
+        if not found:
+            return False
+        self.metrics["target"] = min(found, key=lambda o: (
+            -float(o.get("age_s") or 0.0),
+            abs(float(o.get("bearing_deg") or 0.0))))
+        if len(found) > 1:
+            self.metrics["also_seen"] = [o.get("track_id") for o in found
+                                         if o is not self.metrics["target"]]
+        return True

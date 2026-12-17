@@ -165,6 +165,12 @@ def main() -> int:
     if meta.get("config") and not args.default_config:
         cfg = Config.from_dict(meta["config"])
         src = "from the log"
+        # 0.41.1: the meta holds the SELECTED position source ("auto"); the
+        # one the flight ran on is in its position_source event.
+        from drone_agent.interfaces.replay import load_position_source
+        resolved = load_position_source(args.log)
+        if resolved:
+            cfg.position.source = resolved
     else:
         cfg = Config()
         src = "package defaults"

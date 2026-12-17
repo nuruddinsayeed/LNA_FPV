@@ -1,0 +1,16 @@
+{
+  "fx": 0.6602795456413011,
+  "fy": 0.8771527219955343,
+  "cx": 0.4828524398886572,
+  "cy": 0.5450433360310877,
+  "k1": -0.40846570054915465,
+  "k2": 0.16379200118054266,
+  "k3": 0.0,
+  "k4": 0.0,
+  "model": "pinhole",
+  "width_px": 720,
+  "height_px": 576,
+  "reproj_err_px": 1.4771,
+  "tilt_up_deg": 8.48,
+  "note": "checkerboard 9x6 @ 55mm, 20 views, full analog path, dashboard [pinhole]; kept tilt 8.48\u00b0 from camera_3inchDrone.json"
+}

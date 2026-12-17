@@ -72,6 +72,29 @@ class ObjectObservation:
     last_seen_mono: float = 0.0
     frames_seen: int = 0
 
+    # 0.41. The box's top and bottom edges as elevations above the
+    # HORIZONTAL (camera tilt and airframe pitch included), which sides of
+    # the frame cut the box, and the camera height the frame was taken at.
+    # With these a skill can range any object from two camera heights
+    # without being told how tall it is (perception/edge_fit.py), and it
+    # needs no intrinsics of its own to do it. The elevations are None when
+    # the camera's tilt has not been measured.
+    top_elev_deg: Optional[float] = None
+    bottom_elev_deg: Optional[float] = None
+    top_clipped: bool = False
+    bottom_clipped: bool = False
+    side_clipped: bool = False
+    cam_h_m: Optional[float] = None
+    pitch_deg: Optional[float] = None
+    # Where the frame itself ends, above and below, at the box's column:
+    # what lets a skill predict whether an edge will still be in view from
+    # another height or another distance.
+    frame_top_elev_deg: Optional[float] = None
+    frame_bottom_elev_deg: Optional[float] = None
+    # Why a range was NOT produced, when the reason is worth reading: e.g.
+    # a head range the bottom-clipped bound proved impossible.
+    height_note: Optional[str] = None
+
     @property
     def age_s(self) -> float:
         return max(0.0, self.last_seen_mono - self.first_seen_mono)
@@ -115,6 +138,23 @@ class ObjectObservation:
                      if self.bbox else None),
             "age_s": round(self.age_s, 2),
             "frames_seen": self.frames_seen,
+            "top_elev_deg": (round(self.top_elev_deg, 3)
+                             if self.top_elev_deg is not None else None),
+            "bottom_elev_deg": (round(self.bottom_elev_deg, 3)
+                                if self.bottom_elev_deg is not None
+                                else None),
+            "top_clipped": self.top_clipped,
+            "bottom_clipped": self.bottom_clipped,
+            "side_clipped": self.side_clipped,
+            "cam_h_m": (round(self.cam_h_m, 3)
+                        if self.cam_h_m is not None else None),
+            "frame_elev_deg": ([round(self.frame_top_elev_deg, 2),
+                                round(self.frame_bottom_elev_deg, 2)]
+                               if self.frame_top_elev_deg is not None
+                               and self.frame_bottom_elev_deg is not None
+                               else None),
+            **({"height_note": self.height_note} if self.height_note
+               else {}),
         }
 
     def to_planner_view(self) -> Dict[str, Any]:

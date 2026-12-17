@@ -182,12 +182,26 @@ class CameraIntrinsics:
         """
         return self._rotate(*self._camera_angles(u, v))
 
-    def _rotate(self, bearing: float, elevation: float) -> Tuple[float, float]:
+    def angles_level(self, u: float, v: float,
+                     pitch_deg: float = 0.0) -> Tuple[float, float]:
+        """
+        As angles(), but with the airframe's pitch added to the tilt: the
+        elevation is then above the HORIZONTAL, which is what a range from
+        a height needs. Does not modify the calibration, so it is safe to
+        call from any thread (0.41; height_range used to change
+        tilt_up_deg for the length of the call).
+        """
+        return self._rotate(*self._camera_angles(u, v),
+                            tilt_deg=self.tilt_up_deg + pitch_deg)
+
+    def _rotate(self, bearing: float, elevation: float,
+                tilt_deg: Optional[float] = None) -> Tuple[float, float]:
         """Camera frame -> airframe, about the camera's right axis."""
-        if abs(self.tilt_up_deg) < 1e-9:
+        tilt = self.tilt_up_deg if tilt_deg is None else tilt_deg
+        if abs(tilt) < 1e-9:
             return bearing, elevation
         a, e = math.radians(bearing), math.radians(elevation)
-        th = math.radians(self.tilt_up_deg)
+        th = math.radians(tilt)
         x = math.cos(e) * math.sin(a)
         y = -math.sin(e)                       # y down
         z = math.cos(e) * math.cos(a)
@@ -237,12 +251,7 @@ class CameraIntrinsics:
         # The aircraft's own pitch carries the camera with it, and unlike
         # the mount it changes tick by tick: 0.7 to 1.9 deg nose-down on
         # this airframe holding station, which at 2.5 m is about 0.2 m.
-        saved, self.tilt_up_deg = self.tilt_up_deg, \
-            self.tilt_up_deg + pitch_deg
-        try:
-            bearing, elev = self.angles(u, v_top)
-        finally:
-            self.tilt_up_deg = saved
+        bearing, elev = self.angles_level(u, v_top, pitch_deg)
         rise = object_height_m - camera_height_m
         t = math.tan(math.radians(elev))
         if abs(t) < 1e-6 or rise / t <= 0.0:
@@ -419,6 +428,26 @@ class RangeEstimator:
     # normal here and says nothing about the top.
     min_box_fraction: float = 0.55
     frame_edge: float = 0.985
+    # The other three sides of the frame, for the clipped flags every
+    # observation carries from 0.41 (see edges()). The top uses the
+    # margin approach has refused a cut-off head on since 0.37.
+    top_edge: float = 0.01
+    side_edge: float = 0.01
+    # 0.41. A box cut off by the bottom of the frame bounds the range from
+    # ABOVE, whatever the object is: its lowest part is at or above the
+    # floor and below the frame's bottom edge, so it is no further than
+    #     camera height / tan(depression of that edge).
+    # On 2026-12-11 17:56 a seated person read 7.5 m by head height (the
+    # height assumed was a standing person's) with every box cut off at the
+    # bottom, which put her within 2.2-2.4 m. A head range more than this
+    # fraction over the bound, after its own noise (see from_head_height),
+    # is not used: the height it assumed is wrong. Not a few percent: an
+    # elevation bias moves the range and the bound in opposite directions,
+    # so a standing person whose feet are only just cut off reads about
+    # 1.25 times the bound under the 2 deg bias the offline check flies
+    # with (the over-read the 2026-11-17 tape measured). The seated person
+    # read 3 times it.
+    clipped_bound_slack: float = 0.3
     # Everything the three terms below do not model: posture, where the
     # detector decides hair ends, the pitch not being read at the instant
     # the frame was captured. Measured, same six looks, person tape-measured
@@ -438,7 +467,10 @@ class RangeEstimator:
                  mono_depth_m: Optional[float] = None,
                  camera_height_m: Optional[float] = None,
                  pitch_deg: float = 0.0) -> ObjectObservation:
-        """Fill range_m / range_source / range_sigma_m on `obs`."""
+        """Fill range_m / range_source / range_sigma_m on `obs`, and (0.41)
+        the edge elevations and clipped flags, whatever the range source."""
+
+        self.edges(obs, camera_height_m, pitch_deg)
 
         # 1. The forward lidar, but only if the object is actually on the
         #    beam. A 2 deg beam measures whatever is in front of it, which is
@@ -482,6 +514,60 @@ class RangeEstimator:
         obs.range_source = RangeSource.NONE
         obs.range_sigma_m = None
         return obs
+
+    def edges(self, obs: ObjectObservation,
+              camera_height_m: Optional[float],
+              pitch_deg: float = 0.0) -> ObjectObservation:
+        """
+        The elevation above the horizontal of the box's top and bottom
+        edges, which sides of the frame cut the box, and the camera height
+        the frame was taken at (0.41).
+
+        This is what lets a skill range ANY object without knowing how tall
+        it is: two looks from two camera heights give its range and the
+        height of each edge (perception/edge_fit.py). It needs the camera's
+        tilt, as the head-height range does, and without one the
+        elevations are left unset; the clipped flags need only the box.
+
+        Measured at the box's centre column, as the head range always was.
+        """
+        if obs.bbox is None:
+            return obs
+        x1, y1, x2, y2 = obs.bbox
+        obs.top_clipped = y1 <= self.top_edge
+        obs.bottom_clipped = y2 >= self.frame_edge
+        obs.side_clipped = x1 <= self.side_edge or x2 >= 1.0 - self.side_edge
+        obs.cam_h_m = camera_height_m
+        if abs(self.intrinsics.tilt_up_deg) < 1e-9:
+            return obs
+        u = (x1 + x2) / 2.0
+        obs.top_elev_deg = self.intrinsics.angles_level(u, y1, pitch_deg)[1]
+        obs.bottom_elev_deg = self.intrinsics.angles_level(u, y2,
+                                                           pitch_deg)[1]
+        obs.frame_top_elev_deg = self.intrinsics.angles_level(
+            u, 0.0, pitch_deg)[1]
+        obs.frame_bottom_elev_deg = self.intrinsics.angles_level(
+            u, 1.0, pitch_deg)[1]
+        obs.pitch_deg = pitch_deg
+        return obs
+
+    def clipped_bound(self, obs: ObjectObservation,
+                      camera_height_m: Optional[float],
+                      pitch_deg: float = 0.0) -> Optional[float]:
+        """
+        The furthest a box cut off by the bottom of the frame can be, as a
+        horizontal range; None if the box is not cut off or the geometry
+        is unknown. See clipped_bound_slack.
+        """
+        if (obs.bbox is None or camera_height_m is None
+                or obs.bbox[3] < self.frame_edge
+                or abs(self.intrinsics.tilt_up_deg) < 1e-9):
+            return None
+        u = (obs.bbox[0] + obs.bbox[2]) / 2.0
+        e = self.intrinsics.angles_level(u, 1.0, pitch_deg)[1]
+        if e >= -0.5:
+            return None              # the frame's bottom is not below level
+        return camera_height_m / math.tan(math.radians(-e))
 
     def object_height(self, label: str) -> Optional[Tuple[float, float]]:
         """(height, spread) for a label: measured if given, else the prior."""
@@ -547,6 +633,19 @@ class RangeEstimator:
         sigma = math.sqrt(from_height ** 2 + from_rows ** 2
                           + from_tilt ** 2
                           + (rng * self.residual_frac) ** 2)
+        if obs.bbox[3] >= self.frame_edge:
+            # 0.41: cut off at the bottom, so no further than the bound --
+            # judged on the range less twice its sigma, because one frame's
+            # top edge can sit 1.3 deg low and at 4 m that alone is half
+            # again on the range.
+            bound = self.clipped_bound(obs, camera_height_m, pitch_deg)
+            if (bound is not None and rng - 2.0 * sigma
+                    > bound * (1.0 + self.clipped_bound_slack)):
+                obs.height_note = (
+                    f"head range {rng:.1f} m, but the box is cut off at the "
+                    f"bottom, so it is within {bound:.1f} m: the object is "
+                    f"not {real_h:.2f} m tall (seated?)")
+                return None
         return rng, max(0.05, sigma)
 
     def from_size_prior(self, obs: ObjectObservation

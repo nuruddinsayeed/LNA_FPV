@@ -7,7 +7,7 @@ says which build produced it and a stale extracted copy announces itself
 instead of failing with "unrecognized arguments".
 """
 
-__version__ = "0.40.0"
+__version__ = "0.42.0"
 
 # What changed, newest first — the tool surface, not the internals.
 #

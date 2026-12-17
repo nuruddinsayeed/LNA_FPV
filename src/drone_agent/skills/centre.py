@@ -56,8 +56,16 @@ class Centring:
     PICTURE_AGE_S = 0.25      # how old the picture is when a skill sees it
     HISTORY_S = 1.5
 
-    def __init__(self, yaw_rad: float) -> None:
+    def __init__(self, yaw_rad: float, period_s: Optional[float] = None,
+                 max_step_deg: Optional[float] = None) -> None:
         self.yaw_cmd = float(yaw_rad)      # the heading to command, rad
+        # 0.41.4: per position source (motion.py): on flow at most 2 deg a
+        # second, half of what it was, because each correction is a jump
+        # in the heading the autopilot is asked to hold.
+        if period_s is not None:
+            self.PERIOD_S = float(period_s)
+        if max_step_deg is not None:
+            self.MAX_STEP_DEG = float(max_step_deg)
         self._hist: Deque[Tuple[float, float]] = deque()
         self._t_last = -1e9
         self._last_frame: Optional[Tuple[Any, Any, Any]] = None
@@ -94,9 +102,11 @@ class Centring:
                 self.worst_bearing_deg = b
 
     def update(self, world: WorldState,
-               obj: Optional[Dict[str, Any]]) -> Optional[float]:
+               obj: Optional[Dict[str, Any]],
+               max_step_deg: Optional[float] = None) -> Optional[float]:
         """Make a correction if one is due. Returns it in degrees, or None
-        when nothing changed."""
+        when nothing changed. max_step_deg, if given, caps this one (0.41.4:
+        smaller while the height changes on flow)."""
         self.watch(obj)
         if obj is None or world.pose is None:
             return None
@@ -114,7 +124,9 @@ class Centring:
         then = self.heading_at(world.t_mono - self.PICTURE_AGE_S)
         if then is None:
             then = world.pose.yaw_rad
-        corr = max(-self.MAX_STEP_DEG, min(self.MAX_STEP_DEG, self.GAIN * b))
+        cap = self.MAX_STEP_DEG if max_step_deg is None \
+            else min(self.MAX_STEP_DEG, float(max_step_deg))
+        corr = max(-cap, min(cap, self.GAIN * b))
         self.yaw_cmd = wrap_pi(then + math.radians(corr))
         self._t_last = world.t_mono
         self._last_frame = frame
@@ -127,4 +139,5 @@ class Centring:
         return {"corrections": self.corrections,
                 "turned_deg": round(self.turned_deg, 1),
                 "largest_deg": round(self.largest_deg, 1),
-                "worst_bearing_deg": round(self.worst_bearing_deg, 1)}
+                "worst_bearing_deg": round(self.worst_bearing_deg, 1),
+                "period_s": self.PERIOD_S, "max_step_deg": self.MAX_STEP_DEG}

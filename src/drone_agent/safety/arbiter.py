@@ -25,11 +25,12 @@ from __future__ import annotations
 
 import math
 import time
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from enum import Enum
 from typing import Any, List, Optional, Tuple
 
 from ..config import Config
+from ..position import GPS, JUMP_TEXTS, VIO, effective, per_source
 from ..world.state import WorldState
 
 
@@ -59,6 +60,11 @@ class SetpointRequest:
     # the ordering is the whole point, and waiting for the rate limiter would
     # put it inside the leg, where it cancels the slew.
     immediate: bool = False
+    # 0.41.3: a position target that leaves the heading to the autopilot
+    # on purpose. Every other one without a heading is given the current
+    # heading (see submit). Only the hold after take-off and the settle
+    # use it, before the speed limits are set (executor.launch).
+    free_heading: bool = False
 
     @staticmethod
     def idle(reason: str = "") -> "SetpointRequest":
@@ -68,10 +74,12 @@ class SetpointRequest:
     def position(x: float, y: float, z: float,
                  yaw_rad: Optional[float] = None,
                  reason: str = "",
-                 immediate: bool = False) -> "SetpointRequest":
+                 immediate: bool = False,
+                 free_heading: bool = False) -> "SetpointRequest":
         return SetpointRequest(kind=RequestKind.POSITION, x=x, y=y, z=z,
                                yaw_rad=yaw_rad, reason=reason,
-                               immediate=immediate)
+                               immediate=immediate,
+                               free_heading=free_heading and yaw_rad is None)
 
     @staticmethod
     def yaw(heading_deg: float, rate_dps: float, direction: int,
@@ -84,11 +92,14 @@ class SetpointRequest:
         if self.kind is RequestKind.IDLE:
             return {"kind": "idle", "reason": self.reason}
         if self.kind is RequestKind.POSITION:
-            return {"kind": "position",
-                    "x": _r(self.x), "y": _r(self.y), "z": _r(self.z),
-                    "yaw_deg": (_r(math.degrees(self.yaw_rad))
-                                if self.yaw_rad is not None else None),
-                    "reason": self.reason}
+            out = {"kind": "position",
+                   "x": _r(self.x), "y": _r(self.y), "z": _r(self.z),
+                   "yaw_deg": (_r(math.degrees(self.yaw_rad))
+                               if self.yaw_rad is not None else None),
+                   "reason": self.reason}
+            if self.free_heading:
+                out["free_heading"] = True
+            return out
         return {"kind": "yaw", "heading_deg": _r(self.heading_deg),
                 "rate_dps": self.yaw_rate_dps, "dir": self.yaw_dir,
                 "reason": self.reason}
@@ -169,6 +180,14 @@ class Arbiter:
         self.peak_alt_breach_m = 0.0        # best-estimate frame
         self.peak_alt_breach_ekf_m = 0.0    # commanded (LOCAL_NED) frame
         self.peak_fence_breach_m = 0.0
+        # 0.41.1: the position estimate's own integrity. The last distinct
+        # position sample (t, x, y, vx, vy) and the one before it.
+        self._pos_last: Optional[Tuple[float, float, float,
+                                       Optional[float], Optional[float]]] = None
+        self._pos_prev: Optional[Tuple[float, float, float]] = None
+        self._t_gps_bad: Optional[float] = None
+        self.peak_jump_m = 0.0
+        self.estimator_event: Optional[str] = None
 
         # Counters — these are the evaluation metrics.
         self.counters = {
@@ -178,7 +197,8 @@ class Arbiter:
             "breach_ticks": 0,
             "block_estop": 0, "block_stale": 0,
             "block_disarmed": 0, "sent_position": 0, "sent_yaw": 0,
-            "suppressed_rate": 0,
+            "suppressed_rate": 0, "abort_estimator": 0, "abort_battery": 0,
+            "yaw_filled": 0,
         }
 
     # ───────────────────────── lifecycle ──────────────────────
@@ -232,6 +252,31 @@ class Arbiter:
             self.counters["blocked"] += 1
             return decision
 
+        # 0.41.3: a position target always carries a heading. Without one
+        # ArduCopter's GUIDED turns the nose as WP_YAW_BEHAVIOR says, by
+        # default toward the direction of travel, and under 0.41.1's
+        # 0.2 m/s speed limit a centimetre's correction is travel. 13 Dec,
+        # all 12 flights of both aircraft: the heading moved 18-29 deg
+        # between the end of the climb and the search's first turn. 0.41.0
+        # sent the same holds and set no speed limit, leaving the
+        # autopilot's own, and the 3.5in's heading moved under 1 deg (5 of
+        # 5 flights on 12 Dec).
+        # The heading filled in is the one the aircraft has now. It is not
+        # a safety intervention, so it is not in decision.actions; the
+        # setpoint_applied record shows the heading that went out. A
+        # request marked free_heading goes out as it is: before the speed
+        # limits are set the autopilot holds the heading by itself, and
+        # holds it through an EKF yaw re-alignment too (executor.launch).
+        applied = decision.applied
+        if (applied.kind is RequestKind.POSITION and applied.yaw_rad is None
+                and not applied.free_heading
+                and self.cfg.skills.position_targets_hold_heading
+                and world.pose is not None
+                and world.pose.yaw_rad is not None):
+            decision = replace(decision, applied=replace(
+                applied, yaw_rad=world.pose.yaw_rad))
+            self.counters["yaw_filled"] += 1
+
         self._actuate(decision.applied)
         return decision
 
@@ -276,6 +321,26 @@ class Arbiter:
             return ArbiterDecision(SetpointRequest.idle("pose stale (hold)"),
                                    ["block:stale_hold"], blocked=True)
         self._t_pose_stale_since = None
+
+        # --- the position estimate and the battery (0.41.1) ---------------
+        # Everything below measures the aircraft against its own position
+        # estimate. When that estimate jumps -- a VisOdom reset, a GPS
+        # glitch -- the aircraft has not moved, its frame has, and every
+        # target already commanded now points somewhere else. 12 Dec 12:10:
+        # "VisOdom: reset", the position moved 0.34 m and the yaw 10.5 deg
+        # in one sample, and the approach went on flying in the new frame
+        # with ranges measured in the old one. So it ends the flight. So
+        # does the autopilot's "Battery ... critical", whose own failsafe
+        # action may be none: 12 Dec the 2.2in flew on through two.
+        fault = self.flight_fault(world)
+        if fault is not None:
+            kind, why = fault
+            self.counters[f"abort_{kind}"] += 1
+            if kind == "estimator":
+                self.estimator_event = why
+            return ArbiterDecision(
+                SetpointRequest.idle(f"{kind} fault"), [f"block:{kind}"],
+                blocked=True, abort_reason=why)
 
         # --- drift from the hold point -----------------------------------
         # Measured from the last position target actually transmitted, not
@@ -438,7 +503,8 @@ class Arbiter:
             self.counters["clamp_step"] += 1
 
         applied = SetpointRequest.position(x, y, z, req.yaw_rad, req.reason,
-                                           immediate=req.immediate)
+                                           immediate=req.immediate,
+                                           free_heading=req.free_heading)
         return ArbiterDecision(applied, actions)
 
     # ------------------------------------------------------------------
@@ -491,6 +557,94 @@ class Arbiter:
         # it while the skill believes it is holding station.
         if under > m and alt > 0.10:
             return f"alt below floor by {under:.2f}m"
+        return None
+
+    def flight_fault(self, world: WorldState) -> Optional[Tuple[str, str]]:
+        """
+        ("battery" | "estimator", why) when the flight must end here, else
+        None (0.41.1). Kept apart from the setpoint checks so that
+        tools/safety_replay.py runs exactly this on a recorded flight.
+        """
+        if self.cfg.preflight.land_on_battery_critical:
+            for txt in world.fc_texts or []:
+                low = txt.strip().lower()
+                if low.startswith("battery") and "critical" in low:
+                    return ("battery",
+                            f"the autopilot reported \"{txt}\": landing "
+                            f"here and now, before the pack gives out")
+        broken = self._estimator_fault(world)
+        if broken is not None:
+            return ("estimator", broken)
+        return None
+
+    def _estimator_fault(self, world: WorldState) -> Optional[str]:
+        """
+        Why the position estimate cannot be trusted any more, or None.
+
+        Three signals, per position source (drone_agent/position.py):
+          * the autopilot says so: "VisOdom: reset" / "VisOdom: yaw
+            shifted" (any source: if they appear, a VIO is being fused),
+            "GPS Glitch" (GPS only);
+          * GPS only: the fix has been below 3D for more than a second;
+          * a position sample that lands further than position.jump_m from
+            where the previous sample and the EKF's velocity put it.
+        """
+        src = effective(self.cfg)
+        pats = JUMP_TEXTS.get(VIO, ()) + (JUMP_TEXTS.get(GPS, ())
+                                          if src == GPS else ())
+        for txt in world.fc_texts or []:
+            low = txt.strip().lower()
+            if any(low.startswith(p) for p in pats):
+                return (f"the autopilot reported \"{txt}\": the position "
+                        f"estimate has just moved under the aircraft, so "
+                        f"nothing measured against it can be used")
+
+        if src == GPS and world.gps_fix is not None:
+            pc = self.cfg.position
+            if world.gps_fix < pc.gps_min_fix:
+                if self._t_gps_bad is None:
+                    self._t_gps_bad = world.t_mono
+                elif world.t_mono - self._t_gps_bad > 1.0:
+                    return (f"GPS fix {world.gps_fix} (needs "
+                            f"{pc.gps_min_fix}) for "
+                            f"{world.t_mono - self._t_gps_bad:.1f} s")
+            else:
+                self._t_gps_bad = None
+
+        p = world.pose
+        if p is None:
+            return None
+        now = world.t_mono
+        last = self._pos_last
+        if last is None:
+            self._pos_last = (now, p.x, p.y, p.vx, p.vy)
+            return None
+        if abs(p.x - last[1]) < 1e-6 and abs(p.y - last[2]) < 1e-6:
+            return None                         # the same sample again
+        dt = now - last[0]
+        self._pos_prev = (last[0], last[1], last[2])
+        self._pos_last = (now, p.x, p.y, p.vx, p.vy)
+        if dt <= 0.0 or dt > 1.0:
+            return None                         # a gap: start again
+        # Where the previous sample and the EKF's velocity put this one.
+        # Without a velocity (a log from before 0.41.1) the mean of the two
+        # samples' own velocities is not known, so no motion is assumed:
+        # the limit is sized for that (a step's peak speed in a tenth of a
+        # second is well under it).
+        if p.vx is not None and last[3] is not None:
+            vx = 0.5 * (p.vx + last[3])
+            vy = 0.5 * ((p.vy or 0.0) + (last[4] or 0.0))
+        else:
+            vx = vy = 0.0
+        ex, ey = last[1] + vx * dt, last[2] + vy * dt
+        jump = math.hypot(p.x - ex, p.y - ey)
+        if jump > self.peak_jump_m:
+            self.peak_jump_m = jump
+        limit = per_source(self.cfg.position.jump_m, self.cfg, 0.25)
+        if jump > limit:
+            return (f"the position estimate jumped {jump:.2f} m in one "
+                    f"sample ({dt:.2f} s; the limit is {limit:.2f} m): a "
+                    f"reset or glitch, not a movement")
         return None
 
     def _gross_violation(self, x: float, y: float, z: float,
@@ -559,6 +713,8 @@ class Arbiter:
                 "peak_alt_breach_ekf_m": round(self.peak_alt_breach_ekf_m, 3),
                 "peak_fence_breach_m": round(self.peak_fence_breach_m, 3),
                 "peak_drift_m": round(self.peak_drift_m, 3),
+                "peak_jump_m": round(self.peak_jump_m, 3),
+                "estimator_event": self.estimator_event,
                 "counters": dict(self.counters)}
 
     def summary_lines(self) -> List[str]:

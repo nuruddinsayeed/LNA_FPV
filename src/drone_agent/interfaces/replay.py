@@ -291,6 +291,15 @@ def load_meta(path: str) -> Dict[str, Any]:
     return {}
 
 
+def load_position_source(path: str) -> Optional[str]:
+    """The position source preflight resolved (0.41.1 logs), or None. The
+    meta's config holds what was SELECTED, which may be "auto"."""
+    for rec in load_records(path):
+        if rec.get("type") == "event" and rec.get("kind") == "position_source":
+            return rec.get("resolved")
+    return None
+
+
 # ─────────────────────────── the runner ──────────────────────────
 
 @dataclass

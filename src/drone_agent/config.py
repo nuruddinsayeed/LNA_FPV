@@ -11,7 +11,7 @@ degrees unless the name ends in _RAD.
 """
 
 from dataclasses import dataclass, field, asdict, fields
-from typing import Any, Dict, List
+from typing import Any, Dict, List, Optional
 
 
 # ───────────────────────────── link ──────────────────────────────
@@ -239,6 +239,58 @@ class EnvelopeConfig:
     breach_abort_after: int = 10        # consecutive breaching ticks -> abort
 
 
+# ──────────────────────── position source (0.41.1) ───────────────
+
+@dataclass
+class PositionConfig:
+    """
+    Which sensor the autopilot's horizontal position comes from, and what
+    that means for the stack. Until 0.41.1 every distance rule assumed
+    optical flow. On 2026-12-12 the 3.5in flew on a MicoVIO instead and the
+    flow-only height correction went on shrinking every move by 1.14-1.35.
+
+      auto   read EK3_SRC1_POSXY / EK3_SRC1_VELXY from the autopilot before
+             takeoff and use what it says (VELXY 5 = flow, 6 = VIO, 3 = GPS)
+      flow   optical flow: the height correction applies
+      vio    visual-inertial odometry (ExternalNav): metres are metres
+      gps    GNSS: metres are metres, but only to a metre or two
+
+    A source given here that the autopilot's parameters contradict is
+    refused before arming: the stack would be flying the wrong rules.
+    """
+
+    source: str = "auto"
+    # A position sample that lands further than this from where the last
+    # one and its velocity put it is an estimate that jumped (a VisOdom
+    # reset, an EKF lane switch, a GPS glitch), not an aircraft that moved.
+    # 12 Dec 12:10: a VIO reset moved the position 0.34 m in one sample.
+    jump_m: Dict[str, float] = field(default_factory=lambda: {
+        "flow": 0.25, "vio": 0.25, "gps": 1.0})
+    # How far the camera and the position estimate may disagree about a
+    # target that stands still, before an approach stops: this much, plus
+    # disagree_frac of the distance travelled.
+    disagree_m: Dict[str, float] = field(default_factory=lambda: {
+        "flow": 0.5, "vio": 0.5, "gps": 1.0})
+    disagree_frac: float = 0.15
+    # ... and never less than this many of the two ranges' combined
+    # sigmas. 12 Dec, 2.2in on flow: a first probe good to +-0.6 m was
+    # 0.8 m long, which a plain 0.5 m would have stopped three good
+    # approaches of seven on (15:42, 16:13, 16:17).
+    disagree_sigmas: float = 2.0
+    disagree_stop: bool = True          # False: log it only, as 0.41.0
+    # On the ground before arming: the EKF height must read within this of
+    # zero, and the horizontal position must not move more than this.
+    ground_alt_max_m: float = 0.20
+    ground_drift_max_m: Dict[str, float] = field(default_factory=lambda: {
+        "flow": 0.15, "vio": 0.15, "gps": 2.0})
+    # GPS only: fix needed before arming, and the closest any approach may
+    # stop (a GNSS hold wanders by a metre or so).
+    gps_min_fix: int = 3
+    gps_min_sats: int = 6
+    gps_max_hacc_m: float = 1.5
+    gps_standoff_min_m: float = 2.0
+
+
 # ──────────────────────────── landing ────────────────────────────
 
 @dataclass
@@ -287,6 +339,18 @@ class PreflightConfig:
     handover_timeout_s: float = 120.0
     handover_pose_samples: int = 8
     handover_pose_max_spread_m: float = 0.35
+
+    # 0.41.1: the battery, as the autopilot reads it before take-off, per
+    # cell. 12 Dec, the 2.2in: seven of thirteen flights started at 3.70-
+    # 3.83 V a cell and the autopilot warned "low" within a minute of
+    # hovering, two of them "critical". Cells 0 counts them from the
+    # voltage (about 3.9 V a cell); say --battery-cells if that is wrong.
+    battery_cells: int = 0
+    battery_min_cell_v: float = 3.70     # below this, do not take off
+    battery_warn_cell_v: float = 3.85    # below this, say so
+    # In flight, the autopilot's "Battery ... critical" lands the aircraft
+    # here and now (the autopilot's own failsafe action may be none).
+    land_on_battery_critical: bool = True
 
 
 # ────────────────────────── skill defaults ───────────────────────
@@ -342,8 +406,148 @@ class SkillDefaults:
 
     flow_quality_warn: int = 50         # advisory only, never aborts
 
+    # 0.41.1: the autopilot's own speed limits for GUIDED position targets,
+    # sent with MAV_CMD_DO_CHANGE_SPEED after takeoff and again whenever a
+    # skill that translates starts. Until 0.41.1 the stack never set them,
+    # so a 0.2 m sub-step was flown at whatever WPNAV_SPEED allowed. In the
+    # position estimate's metres: if that under-reads, the aircraft is
+    # faster than this. 0 leaves the autopilot's own value. Descending is
+    # the slowest: the probe goes down toward the floor.
+    max_speed_xy_mps: float = 0.20
+    max_speed_up_mps: float = 0.20
+    max_speed_down_mps: float = 0.15
+
+    # 0.41.3: every position target goes out with a heading: the one the
+    # request names or, if it names none, the one the aircraft has now.
+    # Without a heading ArduCopter's GUIDED points the nose as
+    # WP_YAW_BEHAVIOR says, by default along the direction of travel, and
+    # at the 0.2 m/s limit above a correction of a centimetre counts as
+    # travel: on 13 Dec the heading moved 18-29 deg between the climb and
+    # the search's first turn, on all 12 flights of both aircraft (under
+    # 1 deg on the 3.5in under 0.41.0, which set no speed limit). False
+    # flies as 0.41.2.
+    position_targets_hold_heading: bool = True
+    # 0.41.3: after the climb, hold still this long (per position source)
+    # before any skill runs, and until the heading has stayed within
+    # settle_steady_deg for a second, a second after the EKF last moved
+    # its yaw. On the 2.2in the EKF re-aligns its yaw to the compass
+    # ("ground mag anomaly, yaw re-aligned") once, within 2.1 s of the
+    # end of the climb, on 16 of its 18 flights of 12-13 Dec; a turn in
+    # progress then runs on to where the old frame put its end, at up to
+    # 100 deg/s (13 Dec 02:41: 46 deg in 0.6 s). Never longer than the
+    # time plus extra_s; 0 turns it off.
+    # 0.41.4: none on VIO. The 3.5in held its heading through every
+    # pause of 13 Dec, and turns well; the pilot asked for no pause.
+    post_takeoff_settle_s: Dict[str, float] = field(default_factory=lambda: {
+        "flow": 3.0, "vio": 0.0, "gps": 2.0})
+    post_takeoff_settle_extra_s: float = 4.0
+    settle_steady_deg: float = 3.0
+    # 0.41.3: face_target, handed a search's sighting made a moment ago,
+    # turns toward it at once instead of first holding the heading the
+    # search stopped at. That hold pulled the nose back 11-15 deg, away
+    # from the target, on 5 of 8 VIO acquisitions on 13 Dec, and the turn
+    # toward it came 1.6-3.3 s after the sighting. False flies as 0.41.2.
+    face_turn_on_handover: bool = True
+
+    # 0.41.1: what may be ahead of a translating step. An object nearer to
+    # the path than this (by its most pessimistic range) stops the step.
+    clear_path_m: float = 0.7
+    # 0.41.1: something under the aircraft. A downward range that drops by
+    # this much below what it read when the step began means a chair,
+    # table or bed is underneath: the step stops and goes back to where the
+    # floor was. 12 Dec 12:25: 0.82 -> 0.39 m over a chair seat, and with
+    # the EKF height on the rangefinder the autopilot climbed into the
+    # chair back.
+    floor_rise_m: float = 0.20
+    # 0.41.1: approach never backs up more than this in total. It cannot
+    # see behind it; on 12 Dec 12:10 it backed 1 m into a table. And a range
+    # inside the floor ends the approach where it is, instead of backing
+    # out of it (False: back out, as 0.41.0).
+    max_retreat_m: float = 0.30
+    stop_when_too_close: bool = True
+    # 0.41.1: standoff_m is a minimum. Arrived means standoff <= range <=
+    # standoff + tolerance, aiming for the middle of that band, instead of
+    # anywhere within tolerance either side. False flies as 0.41.0.
+    standoff_one_sided: bool = True
+
 
 # ──────────────────────────── top level ──────────────────────────
+
+def _per_source(flow: float, vio: float, gps: float):
+    return field(default_factory=lambda: {"flow": flow, "vio": vio,
+                                          "gps": gps})
+
+
+@dataclass
+class MotionConfig:
+    """
+    0.41.4: how hard the aircraft is asked to turn and to change height,
+    per position source (drone_agent/motion.py reads it). A table without
+    the source -- every table, in a log from before 0.41.4 -- means what
+    0.41.3 did, so old flights replay as they flew.
+
+    Optical flow (the 2.2in) is the gentle one. Flow sees a turn as the
+    floor moving and relies on the gyro to take it out, and on 13 Dec the
+    2.2in slid 0.09-0.30 m in each turn of the search and the 2 s after it,
+    against 0.05-0.18 m on the 3.5in on VIO, which turned the same way.
+    Its height changes came with 4-5 nose corrections each, and at 17:42
+    the second sub-step of a descent went out 0.4 s after the first, the
+    heading swung 17 deg and the pilot took over. So on flow: smaller and
+    slower turns, a longer pause after each, a nose held still while the
+    height changes, height changes in small steps, and a pause after them.
+
+    VIO (the 3.5in) handled the same turns well: turns half as fast again,
+    shorter pauses, and none after take-off (skills.post_takeoff_settle_s),
+    but not as fast as the autopilot would go.
+    """
+    # Every CONDITION_YAW: the search's legs, face_target's turns.
+    yaw_rate_dps: Dict[str, float] = _per_source(15.0, 30.0, 20.0)
+    search_leg_deg: Dict[str, float] = _per_source(30.0, 45.0, 45.0)
+    # Still after a turn (a search leg, a face turn) before the next thing.
+    turn_settle_s: Dict[str, float] = _per_source(2.5, 1.0, 2.0)
+    # face_target's largest single turn; more is turned in turns of this.
+    # 0: no limit.
+    turn_max_deg: Dict[str, float] = _per_source(30.0, 0.0, 0.0)
+    # face_target: a correction up to this moves the held heading at once
+    # (a nudge, the autopilot turning as fast as it will); above it, a
+    # turn at yaw_rate_dps.
+    nudge_max_deg: Dict[str, float] = _per_source(10.0, 20.0, 20.0)
+    nudge_settle_s: Dict[str, float] = _per_source(1.0, 0.6, 0.8)
+    # approach: the most one re-centring at rest moves the held heading.
+    centre_max_deg: Dict[str, float] = _per_source(8.0, 10.0, 10.0)
+    # approach: nose corrections while it moves -- the most one may be,
+    # and how often -- and the most while the height changes. Half the
+    # size on flow, but not rarer: what the camera sees the aircraft turn
+    # without its EKF knowing must still be followed. That was 2-4.6 deg/s
+    # on the 2.2in on 19 Nov, and at most 2 deg/s on 12-13 Dec (0.1-0.7
+    # typical, findings_2026-12-13_afternoon.md). 2 deg every 0.6 s
+    # follows 3.3 deg/s: in the offline check an approach on flow arrives
+    # with 3 deg/s unseen and fails at 3.5; with 1 deg while the height
+    # changes it failed at 3.
+    centring_step_deg: Dict[str, float] = _per_source(2.0, 4.0, 4.0)
+    centring_period_s: Dict[str, float] = _per_source(0.6, 0.5, 0.5)
+    centring_climb_step_deg: Dict[str, float] = _per_source(2.0, 4.0, 4.0)
+    # Height changes (the approach's probe and its way back, climb_to):
+    # this much every height_step_s, then still for height_settle_s.
+    height_step_m: Dict[str, float] = _per_source(0.06, 0.12, 0.12)
+    height_step_s: Dict[str, float] = _per_source(0.8, 0.5, 0.5)
+    height_settle_s: Dict[str, float] = _per_source(2.0, 0.5, 0.8)
+    # climb_to in those steps (1), or the whole change as one target (0).
+    climb_in_steps: Dict[str, float] = _per_source(1.0, 0.0, 0.0)
+    # move: inside its tolerance this long = arrived.
+    move_settle_s: Dict[str, float] = _per_source(2.0, 0.6, 1.0)
+    # A probe height change that has stopped short counts as arrived (1),
+    # or waits for the EKF to reach the height asked (0). Since 0.41.5, on
+    # flow only. The 2.2in's EKF sometimes reports a sink of 0.06-0.10 m/s
+    # while it holds height (vibration), and its height controller then
+    # holds about 0.1 m above any target: on 14 Dec five of 16 height
+    # changes hung 7-9 s at their last sub-step until the deadline, height
+    # changes took more than half of the 65-80 s approaches, and one failed
+    # outright (17:13). The look takes its height from the rangefinder, so
+    # looking from where the aircraft stopped loses nothing but a little
+    # baseline. VIO and GPS never hung, and keep 0.41.4's behaviour.
+    probe_accept_stopped: Dict[str, float] = _per_source(1.0, 0.0, 0.0)
+
 
 @dataclass
 class Config:
@@ -355,6 +559,8 @@ class Config:
     landing: LandingConfig = field(default_factory=LandingConfig)
     preflight: PreflightConfig = field(default_factory=PreflightConfig)
     skills: SkillDefaults = field(default_factory=SkillDefaults)
+    position: PositionConfig = field(default_factory=PositionConfig)
+    motion: MotionConfig = field(default_factory=MotionConfig)
 
     # WHICH AIRCRAFT. There is more than one, they behave differently, and
     # a log that does not say which one flew is not evidence of anything.
@@ -390,6 +596,7 @@ class Config:
             "forward_rf": ForwardRangefinderConfig,
             "envelope": EnvelopeConfig, "landing": LandingConfig,
             "preflight": PreflightConfig, "skills": SkillDefaults,
+            "position": PositionConfig, "motion": MotionConfig,
         }
         kwargs: Dict[str, Any] = {}
         for name, klass in sections.items():
@@ -423,10 +630,48 @@ LEGACY_DEFAULTS: Dict[str, Dict[str, Any]] = {
     # Before 0.15.0 a leg completed on the first heading sample inside the
     # tolerance.
     # Before 0.20.0 `move` commanded EKF metres, not real metres.
-    "skills": {"yaw_confirm_samples": 1, "move_scale_by_height": False},
+    # Before 0.41.1 the stack set no speed limits, looked at nothing ahead
+    # or under a step, backed up as far as a range asked, and arrived
+    # anywhere within tolerance either side of the standoff.
+    "skills": {"yaw_confirm_samples": 1, "move_scale_by_height": False,
+               "max_speed_xy_mps": 0.0, "max_speed_up_mps": 0.0,
+               "max_speed_down_mps": 0.0, "clear_path_m": 0.0,
+               "floor_rise_m": 0.0, "max_retreat_m": 1e9,
+               "stop_when_too_close": False,
+               "standoff_one_sided": False,
+               # Before 0.41.3 a position target without a heading went
+               # out without one, nothing waited after take-off, and
+               # face_target held the search's last heading first.
+               "position_targets_hold_heading": False,
+               "post_takeoff_settle_s": {"flow": 0.0, "vio": 0.0,
+                                         "gps": 0.0},
+               "face_turn_on_handover": False},
+    # Before 0.41.1 there was no position section: every rule assumed
+    # optical flow, which is what "auto" means to a skill until preflight
+    # has resolved it.
+    "position": {"source": "auto", "disagree_stop": False},
+    # ... and nothing looked at the battery.
+    "preflight": {"battery_min_cell_v": 0.0, "battery_warn_cell_v": 0.0,
+                  "land_on_battery_critical": False},
+    # Before 0.41.4 every source turned and climbed the same way: empty
+    # tables, which motion.py reads as 0.41.3's values.
+    "motion": {f.name: {} for f in fields(MotionConfig)},
 }
 
 DEFAULT = Config()
+
+
+def airframe_cells(label: Optional[str]) -> int:
+    """0.41.1: the cells in the packs the two airframes fly, as their
+    voltages showed on 12 Dec (12.2 V full on the 2.2in, 16.5 V on the
+    3.5in); 0 for any other label. Counting cells from the voltage takes a
+    flat 4S for a full 3S."""
+    s = (label or "").strip().lower()
+    if s.startswith("2.2in"):
+        return 3
+    if s.startswith("3.5in"):
+        return 4
+    return 0
 
 
 # ───────────────────────── MAVLink constants ─────────────────────
@@ -448,6 +693,8 @@ MASK_POSITION_YAW = 0b100111111000
 WIRE_SIZE = {
     "SET_POSITION_TARGET_LOCAL_NED": 65,
     "COMMAND_LONG": 45,
+    "PARAM_REQUEST_READ": 32,
+    "GPS_RAW_INT": 64,
     "HEARTBEAT": 21,
     "ATTITUDE": 40,
     "LOCAL_POSITION_NED": 40,

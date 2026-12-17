@@ -127,6 +127,11 @@ class MavlinkVehicle:
         self._lq: Optional[int] = None
         self._batt_pct: Optional[float] = None
         self._batt_v: Optional[float] = None
+        # 0.41.1
+        self._vxy: Optional[tuple] = None
+        self._params: Dict[str, float] = {}
+        self._pending_texts: List[str] = []
+        self._gps: Optional[tuple] = None
 
         self._acks: Dict[int, tuple] = {}
         self.msg_counts: Dict[str, int] = {}
@@ -244,9 +249,12 @@ class MavlinkVehicle:
         c = self.cfg.link
         self._say("Configuring telemetry rates for the RC link...")
 
+        gps = (self.cfg.position.source == "gps")
         if c.mute_enable:
             muted = 0
             for name in c.mute_messages:
+                if gps and name == "GPS_RAW_INT":
+                    continue
                 msg_id = getattr(mavutil.mavlink, "MAVLINK_MSG_ID_" + name,
                                  None)
                 if msg_id is None:
@@ -272,6 +280,12 @@ class MavlinkVehicle:
         ):
             self._set_message_interval(msg_id, hz)
             self._say(f"  {label} -> {hz:.1f} Hz")
+            time.sleep(0.15)
+            self.poll()
+        if gps:
+            self._set_message_interval(
+                mavutil.mavlink.MAVLINK_MSG_ID_GPS_RAW_INT, 1.0)
+            self._say("  GPS_RAW_INT -> 1.0 Hz (position source GPS)")
             time.sleep(0.15)
             self.poll()
 
@@ -319,6 +333,7 @@ class MavlinkVehicle:
                 self._pos = (msg.x, msg.y, msg.z)
                 self._t_pos = now
                 self._vz = msg.vz
+                self._vxy = (msg.vx, msg.vy)
             elif t == "ATTITUDE":
                 self._yaw = msg.yaw
                 self._pitch_deg = math.degrees(msg.pitch)
@@ -355,11 +370,23 @@ class MavlinkVehicle:
                     self._batt_v = volts[0] / 1000.0
             elif t == "COMMAND_ACK":
                 self._acks[msg.command] = (msg.result, now)
+            elif t == "PARAM_VALUE":
+                pid = msg.param_id
+                if isinstance(pid, bytes):
+                    pid = pid.decode("ascii", "ignore")
+                self._params[str(pid).rstrip("\x00").strip().upper()] = \
+                    float(msg.param_value)
+            elif t == "GPS_RAW_INT":
+                hacc = getattr(msg, "h_acc", 0) or 0
+                self._gps = (int(msg.fix_type),
+                             int(getattr(msg, "satellites_visible", 0)),
+                             (hacc / 1000.0) if hacc else None)
             elif t == "STATUSTEXT":
                 txt = (msg.text.strip() if isinstance(msg.text, str)
                        else str(msg.text))
                 if txt:
                     self.statustexts.append(txt)
+                    self._pending_texts.append(txt)
                     self._say(f"  [FC] {txt}")
                     if self.on_statustext is not None:
                         try:
@@ -390,6 +417,10 @@ class MavlinkVehicle:
     def get_state(self) -> WorldState:
         return self._last_state if self._last_state else self.poll()
 
+    def mark_texts_delivered(self) -> None:
+        """The autopilot texts in the last state have been acted on."""
+        self._pending_texts = []
+
     def _build_state(self) -> WorldState:
         now = time.monotonic()
         pose = None
@@ -397,8 +428,17 @@ class MavlinkVehicle:
         if self._pos is not None and self._yaw is not None:
             pose = Pose(x=self._pos[0], y=self._pos[1], z=self._pos[2],
                         yaw_rad=self._yaw, vz=self._vz,
-                        pitch_deg=self._pitch_deg, roll_deg=self._roll_deg)
+                        pitch_deg=self._pitch_deg, roll_deg=self._roll_deg,
+                        vx=self._vxy[0] if self._vxy else None,
+                        vy=self._vxy[1] if self._vxy else None)
             pose_age = now - self._t_pos
+        # Every text not yet handed to a skill tick. Other pollers (a
+        # command waiting for its ACK) see them too but do not consume them:
+        # the executor calls mark_texts_delivered() after each tick, so a
+        # "VisOdom: reset" that arrives while a CONDITION_YAW waits for its
+        # ACK still reaches the arbiter.
+        texts = list(self._pending_texts)
+        gps = self._gps
 
         link_age = (now - self._t_hb) if self._t_hb else math.inf
         down = self.rf.down
@@ -435,6 +475,10 @@ class MavlinkVehicle:
             battery_pct=self._batt_pct,
             battery_v=self._batt_v,
             origin=self.origin,
+            fc_texts=texts,
+            gps_fix=gps[0] if gps else None,
+            gps_sats=gps[1] if gps else None,
+            gps_hacc_m=gps[2] if gps else None,
         )
 
     # ─────────────────────── link helpers ─────────────────────
@@ -522,6 +566,73 @@ class MavlinkVehicle:
         if not quiet:
             self._say(f"  {label}: no ACK after {retries} attempts")
         return None
+
+    def read_params(self, names: List[str], timeout_s: float = 1.5,
+                    retries: int = 2) -> Dict[str, Optional[float]]:
+        """
+        Read parameters by name (PARAM_REQUEST_READ), on the ground, before
+        arming. A parameter that does not answer is None: the caller decides
+        whether that matters. Nothing here raises.
+        """
+        out: Dict[str, Optional[float]] = {}
+        for name in names:
+            key = name.upper()
+            self._params.pop(key, None)
+            got = None
+            for _ in range(max(1, retries)):
+                try:
+                    self.master.mav.param_request_read_send(
+                        self.master.target_system,
+                        self.master.target_component, key.encode("ascii"), -1)
+                except Exception:
+                    break
+                self._count_uplink("PARAM_REQUEST_READ")
+                deadline = time.monotonic() + timeout_s
+                while time.monotonic() < deadline:
+                    self.poll()
+                    if key in self._params:
+                        got = self._params[key]
+                        break
+                    time.sleep(0.02)
+                if got is not None:
+                    break
+            out[key] = got
+        return out
+
+    def set_speed_limits(self, xy_mps: float, up_mps: float, down_mps: float,
+                         wait: bool = True) -> Dict[str, Any]:
+        """
+        MAV_CMD_DO_CHANGE_SPEED for GUIDED position targets: ground speed
+        (type 1), climb (2) and descent (3). A speed of 0 is not sent. With
+        wait=False the commands go out and the ACKs are not waited for (in
+        flight, from the tick loop); they are counted in the log anyway.
+        ArduCopter resets these to WPNAV_* whenever GUIDED re-enters
+        position control, so they are sent after the first position target
+        and again when a skill that translates starts.
+        """
+        out: Dict[str, Any] = {}
+        for kind, label, v in ((1, "xy", xy_mps), (2, "up", up_mps),
+                               (3, "down", down_mps)):
+            if not v or v <= 0:
+                continue
+            if wait:
+                res = self.send_command(
+                    mavutil.mavlink.MAV_CMD_DO_CHANGE_SPEED,
+                    [kind, float(v), -1, 0], retries=2, ack_timeout=1.0,
+                    label=f"SPEED {label} {v:.2f} m/s", quiet=True)
+                out[label] = {"mps": v, "result": res}
+            else:
+                try:
+                    self.master.mav.command_long_send(
+                        self.master.target_system,
+                        self.master.target_component,
+                        mavutil.mavlink.MAV_CMD_DO_CHANGE_SPEED, 0,
+                        kind, float(v), -1, 0, 0, 0, 0)
+                    self._count_uplink("COMMAND_LONG")
+                    out[label] = {"mps": v, "result": "sent"}
+                except Exception as e:
+                    out[label] = {"mps": v, "result": f"send failed: {e}"}
+        return out
 
     def command_mode_oneshot(self, mode_num: int) -> None:
         """Fire-and-forget mode request. Does not block, does not raise.

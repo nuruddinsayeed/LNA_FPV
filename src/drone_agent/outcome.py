@@ -67,10 +67,28 @@ RULES: List[Tuple[Kind, str, str]] = [
     (Kind.FAILED,  "target lost",                  "is not in view"),
     (Kind.FAILED,  "target lost",                  "not in view"),
     (Kind.FAILED,  "no steady view",               "no steady view"),
+    # 0.41's probe. A height change that did not happen is the aircraft's;
+    # an object that could not be measured is a refusal to act on a guess.
+    (Kind.FAILED,  "height change did not complete",
+     "height change did not complete"),
+    (Kind.STOPPED, "target could not be measured", "could not measure"),
+    # 2026-12-11 17:56 ended this way under 0.40 and fell through to
+    # "unclassified": the approach refused every range as too loose.
+    (Kind.STOPPED, "no range good enough to act on", "no range good enough"),
     (Kind.FAILED,  "nothing found",                "found nothing"),
     (Kind.FAILED,  "nothing found",                "no person"),
     (Kind.FAILED,  "did not arrive",               "did not arrive"),
     (Kind.FAILED,  "did not converge",             "still "),
+    # 0.41.1's guards, unclassified until 0.41.3 (5 of 12 flights of
+    # 13 Dec). Something in the way is a guard whether the step was refused
+    # before it began ("not allowed: a person is in the way") or stopped
+    # during it ("stopped: a chair is in the way"), so it comes before the
+    # general refusal below.
+    (Kind.STOPPED, "something in the way",         "in the way"),
+    (Kind.STOPPED, "too close",                    "too close"),
+    # The pilot took the aircraft: the mission did not happen without
+    # them. All three of 13 Dec were the yaw after take-off.
+    (Kind.FAILED,  "pilot took over",              "pilot takeover"),
     (Kind.FAILED,  "step refused",                 "not allowed"),
     (Kind.FAILED,  "range and movement disagree",  "disagree"),
     (Kind.FAILED,  "mode left GUIDED",             "mode"),

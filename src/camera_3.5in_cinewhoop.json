@@ -1,0 +1,16 @@
+{
+  "fx": 0.4354994938626324,
+  "fy": 0.5768012568654026,
+  "cx": 0.4924057865869539,
+  "cy": 0.5269924463025315,
+  "k1": 0.0044053962705946515,
+  "k2": -0.020181536188075392,
+  "k3": 0.01931515526502251,
+  "k4": -0.006681945320530393,
+  "model": "fisheye",
+  "width_px": 720,
+  "height_px": 576,
+  "reproj_err_px": 0.3411,
+  "tilt_up_deg": 8.42,
+  "note": "checkerboard 9x6 @ 55mm, 20 views, full analog path, dashboard, 5 outlier view(s) dropped [fisheye]; tilt measured on a wall: lens 0.8 m, mark 1.07 m, wall 1.82 m"
+}

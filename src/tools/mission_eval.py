@@ -71,6 +71,10 @@ def load(path: str, cases: Optional[Dict[str, Any]] = None
                     detail=x.get("detail") or {})
               for x in rows
               if x.get("type") == "skill" and x.get("phase") == "result"]
+    # 0.41.3: the settle after take-off is not a step of any mission. One
+    # that went well is left out; one that did not is the reason.
+    stages = [st for st in stages
+              if not (st.skill == "settle" and st.ok)]
     airborne = any((x.get("rngfnd_down_raw") or 0) > 0.3
                    for x in rows if x.get("type") == "tick")
     instr = hdr.get("instruction") or ""
@@ -272,7 +276,7 @@ def main() -> int:
             print(f"        --alt-max 1.2 --airframe 2.2in-cinewhoop "
                   f"--perception yoloe \\")
             print(f"        --camera 1 --intrinsics camera.json --classes "
-                  f"person,chair \\")
+                  f"person,chair --only-classes \\")
             print(f"        --target-class person --target-height 1.73")
 
     unclassified = [o for o in outcomes if "unclassified" in o.label]

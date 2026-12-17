@@ -80,6 +80,7 @@ class MeasureRange(HoldingSkill):
     """Measure how far away a target is by stepping sideways and watching how far it moves in the picture."""
 
     name = "measure_range"
+    translates = True
     schema = {
         "type": "object",
         "properties": {

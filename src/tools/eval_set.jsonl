@@ -5,7 +5,12 @@
 #
 # Run it with:
 #   python tools/plan_mission.py grade tools/eval_set.jsonl --repeat 5 \
-#       --classes person,chair --alt-max 1.2
+#       --classes person,chair --only-classes --alt-max 1.2
+#
+# --only-classes (0.42) is how the set was written and the thesis numbers
+# were made: the camera can look for a person or a chair and nothing else.
+# Without it a plan may name any object, and some refusals here stop being
+# the only right answer ("fly to the door" can then be an approach).
 #
 # 1. one skill, no parameters worth checking
 {"id": "search-360", "category": "single", "text": "look around for a person", "must": [{"skill": "rotate_search", "params": {"target_class": "person"}}], "max_steps": 2, "flyable": true}

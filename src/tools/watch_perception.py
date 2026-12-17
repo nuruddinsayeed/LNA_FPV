@@ -107,9 +107,11 @@ def found_rule() -> Dict[str, float]:
     try:
         from drone_agent.skills.rotate_search import RotateSearch as R
         return {"min_age_s": R.MIN_TRACK_AGE_S, "min_frames": R.MIN_FRAMES,
-                "max_sigma_m": R.MAX_RANGE_SIGMA_M}
+                "max_sigma_m": R.MAX_RANGE_SIGMA_M,
+                "require_range": float(bool(R.REQUIRE_RANGE))}
     except Exception:
-        return {"min_age_s": 0.5, "min_frames": 3, "max_sigma_m": 0.6}
+        return {"min_age_s": 0.5, "min_frames": 3, "max_sigma_m": 0.6,
+                "require_range": 0.0}
 
 
 def why_not_found(obj: Dict[str, Any], rule: Dict[str, float]
@@ -122,6 +124,9 @@ def why_not_found(obj: Dict[str, Any], rule: Dict[str, float]
         return "track too young"
     if obj.get("frames_seen", 0) < rule["min_frames"]:
         return "too few frames"
+    # From 0.41 the search no longer asks for a range: approach measures it.
+    if not rule.get("require_range", 1.0):
+        return None
     if obj.get("range_m") is None:
         return "no range"
     sigma = obj.get("range_sigma_m")

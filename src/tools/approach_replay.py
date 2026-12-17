@@ -182,6 +182,28 @@ def report(path: str, label: str, height_m: float) -> Optional[float]:
             print(f"    believed {d['range_m']} m against a "
                   f"{d.get('standoff_m')} m standoff, {d.get('steps')} steps, "
                   f"travelled {d.get('travelled_m')} m")
+        # 0.41: the skill ranged from its own probe, not from perception's
+        # head range (the looks above), which assumes a height. What it
+        # measured and what it ranged with are in its result.
+        for p in d.get("probe") or []:
+            fit = p.get("fit") or {}
+            edges = ", ".join(
+                f"{e} {fit[e]['height_m']:.2f} m"
+                + (" (one look)" if fit[e].get("derived") else "")
+                for e in ("top", "bottom")
+                if isinstance(fit.get(e), dict) and fit[e].get("ok"))
+            looks = ", ".join(f"{lk['h_m']:.2f}" for lk in p.get("looks", []))
+            print(f"    probe {p.get('probe')} ({p.get('why')}): looked from "
+                  f"{looks} m; "
+                  + (f"{fit.get('range_m')} +- {fit.get('range_sigma_m')} m, "
+                     f"{edges}" if fit.get("use") else
+                     f"no fit: {fit.get('why', p.get('skipped', '-'))}")
+                  + (f"; bias {p['bias_deg']} deg" if p.get("bias_deg")
+                     else ""))
+        rungs = [r for r in d.get("ladder") or [] if r.get("source")]
+        if rungs:
+            print("    its own ranges: " + " -> ".join(
+                f"{r['range_m']:.2f} ({r['source']})" for r in rungs))
     print(f"  the target moved at most {worst:.2f} m during the approach")
     return worst
 

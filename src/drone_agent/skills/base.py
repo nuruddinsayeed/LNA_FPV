@@ -119,8 +119,12 @@ class SkillResult:
         }
         if self.reason:
             out["reason"] = self.reason
-        if self.detail:
-            out["detail"] = self.detail
+        # 0.41.3: keys starting with "_" are for the next skill (the
+        # search's sighting time and turn rate), not for the planner.
+        detail = {k: v for k, v in (self.detail or {}).items()
+                  if not str(k).startswith("_")}
+        if detail:
+            out["detail"] = detail
         if self.final_pose:
             out["final_pose"] = self.final_pose
         return out

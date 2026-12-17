@@ -41,8 +41,9 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from drone_agent import __version__
 from drone_agent.config import Config
-from drone_agent.planner import (DEFAULT_MAX_TOKENS, LLMError,
-                                 OpenAICompatLLM, Planner, format_plan)
+from drone_agent.planner import (ALWAYS_LOOK_FOR, DEFAULT_MAX_TOKENS,
+                                 LLMError, OpenAICompatLLM, Planner,
+                                 format_plan, parse_names)
 from drone_agent.grade import Case, grade, load_cases
 from drone_agent.planner import Step
 from drone_agent.skills import catalogue
@@ -62,10 +63,17 @@ def make_llm(args: argparse.Namespace, need_model: bool = True) -> Any:
 
 
 def make_planner(args: argparse.Namespace) -> Planner:
-    classes = ([c.strip().lower() for c in args.classes.split(",")
-                if c.strip()] if args.classes else None)
+    """As run_mission plans (0.42): --classes is what the camera always looks
+    for and the plan may name anything else too; --only-classes makes it a
+    fixed list, which is how the thesis benchmarks were run."""
+    look_for = (parse_names(args.classes) if args.classes is not None
+                else list(ALWAYS_LOOK_FOR))
     alt = args.alt_max or Config().envelope.alt_max_m
-    return Planner(make_llm(args), catalogue(), alt, classes)
+    if args.only_classes:
+        if not look_for:
+            sys.exit("--only-classes needs --classes")
+        return Planner(make_llm(args), catalogue(), alt, look_for)
+    return Planner(make_llm(args), catalogue(), alt, always=look_for)
 
 
 def run_models(args: argparse.Namespace) -> int:
@@ -124,6 +132,7 @@ def run_bench(args: argparse.Namespace) -> int:
         fh.write(json.dumps({"type": "meta", "version": __version__,
                              "model": args.llm_model, "url": args.llm_url,
                              "repeat": args.repeat, "classes": args.classes,
+                             "only_classes": args.only_classes,
                              "max_tokens": args.max_tokens,
                              "no_think": args.no_think,
                              "system_prompt": planner.system}) + "\n")
@@ -297,7 +306,8 @@ def run_grade(args: argparse.Namespace) -> int:
         fh.write(json.dumps({
             "type": "meta", "version": __version__, "model": args.llm_model,
             "url": args.llm_url, "repeat": args.repeat,
-            "classes": args.classes, "max_tokens": args.max_tokens,
+            "classes": args.classes, "only_classes": args.only_classes,
+            "max_tokens": args.max_tokens,
             "no_think": args.no_think, "eval_set": str(args.text),
             "cases": len(cases), "system_prompt": planner.system}) + "\n")
         for case in cases:
@@ -394,8 +404,12 @@ def main() -> int:
     ap.add_argument("--json-mode", action="store_true",
                     help="ask the server to force JSON output (not every "
                          "server supports it)")
-    ap.add_argument("--classes", help="what the camera will look for, e.g. "
-                                      "person,chair")
+    ap.add_argument("--classes", help="what the camera always looks for "
+                                      "(default person,chair); a plan may "
+                                      "name other objects too")
+    ap.add_argument("--only-classes", action="store_true",
+                    help="a plan may name --classes and nothing else (as "
+                         "before 0.42, and as the thesis benchmarks ran)")
     ap.add_argument("--alt-max", type=float)
     ap.add_argument("--repeat", type=int, default=1)
     ap.add_argument("--show-prompt", action="store_true")

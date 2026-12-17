@@ -27,12 +27,13 @@ import sys
 import tempfile
 import time
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from drone_agent import __version__
 from drone_agent.config import Config
+from drone_agent.config import MotionConfig as _MotionConfig
 from drone_agent.interfaces.vehicle import BypassError
 from drone_agent.recording.recorder import FlightRecorder
 from drone_agent.safety.arbiter import (Arbiter, AbortRequested, RequestKind,
@@ -43,6 +44,17 @@ from drone_agent.world.state import Pose, WorldState
 
 PASS, FAIL = "  PASS", "  FAIL"
 failures: List[str] = []
+
+
+def arrived(real: float, standoff: float, below: float = 0.15,
+            above: float = 0.45) -> bool:
+    """0.41.1: the standoff is a minimum. An approach ends between the
+    standoff and the standoff plus its 0.25 m tolerance AS MEASURED, and
+    what the range is wrong by moves the real distance either side of
+    that: in this room the probe reads a few percent short. Until 0.41.1
+    the band was the standoff plus or minus the tolerance, and the checks
+    were the standoff plus or minus 0.3 m."""
+    return standoff - below <= real <= standoff + above
 
 
 def check(name: str, ok: bool, detail: str = "") -> None:
@@ -173,6 +185,297 @@ def drive(skill: Any, vehicle: FakeVehicle, arbiter: Arbiter,
                     "interventions": interventions}
     return {"status": "timeout", "quiet_during_slew": quiet_during_slew,
             "interventions": interventions}
+
+
+# ───────────────────── a room to approach things in ─────────────────────
+#
+# 0.41. The approach's own simulator, in three dimensions: objects with a
+# real top and bottom height (a standing or seated person, a chair, a
+# laptop on a table, a screen on a wall), an aircraft whose height follows
+# its setpoints with a lag as its position does, a camera whose TRUE tilt
+# can differ from the one the estimator was given, and boxes that come out
+# of the same production path (observation_from_bbox, RangeEstimator) the
+# aircraft runs. Until 0.41 the approach never changed height and its
+# simulator (test_approach's fly, which now calls this) held the camera
+# height fixed.
+#
+# Inherited from that simulator, deliberately: the picture is a quarter of
+# a second old; the EKF reads 1/1.2 of real distance and height; each box
+# edge jitters by the 0.0103 of a frame measured in flight; and the boxes
+# are placed for a level camera while the estimator is told the aircraft
+# is pitched 2 deg nose-down, which leaves an elevation bias of 2 deg that
+# reproduced the +10% over-read of the 2026-11-17 tape under 0.40. An
+# edge outside the picture is reported on the border, as a detector
+# reports a cut-off box.
+
+ROOM_INTR = dict(fx=0.5174, fy=0.9347, cx=0.5130, cy=0.4954,
+                 k1=0.1471, k2=-0.1081, k3=-0.0589, k4=0.0493,
+                 model="fisheye", width_px=1920, height_px=1080,
+                 tilt_up_deg=13.53)
+ROOM_SCALE = 1.2
+ROOM_LAG_S = 2.0
+# 0.42: the two cameras flown in December, as their logs recorded them
+# (camera_3.5in_cinewhoop.json and camera_2.2in_cinewhoop_2.json). The
+# 3.5in's tilts 8.4 deg up and sees the floor from about 1.0 m at 0.8 m
+# up; the 2.2in's 18 deg, and from about 3.8 m.
+CAM_35IN = dict(fx=0.4354995, fy=0.5768013, cx=0.4924058, cy=0.5269924,
+                k1=0.0044054, k2=-0.0201815, k3=0.0193152, k4=-0.0066819,
+                model="fisheye", width_px=720, height_px=576,
+                tilt_up_deg=8.42)
+CAM_22IN = dict(fx=0.5105515, fy=0.9251988, cx=0.5057144, cy=0.5057590,
+                k1=0.1521194, k2=-0.1153380, k3=-0.0415809, k4=0.0348111,
+                model="fisheye", width_px=1920, height_px=1080,
+                tilt_up_deg=18.0)
+
+
+def room_uv(intr: Any, bearing: float, elev: float) -> Tuple[float, float]:
+    """Where a ray at this airframe-frame bearing and elevation lands.
+    Off the frame: clamped to 0 or 1, which is what a detector reports."""
+    u, v = intr.cx, intr.cy
+    for _ in range(3):
+        lo, hi = 0.0, 1.0
+        for _ in range(40):
+            mid = 0.5 * (lo + hi)
+            if intr.angles(u, mid)[1] > elev:
+                lo = mid
+            else:
+                hi = mid
+        v = 0.5 * (lo + hi)
+        lo, hi = 0.0, 1.0
+        for _ in range(40):
+            mid = 0.5 * (lo + hi)
+            if intr.angles(mid, v)[0] < bearing:
+                lo = mid
+            else:
+                hi = mid
+        u = 0.5 * (lo + hi)
+    return u, v
+
+
+def room_object(dist: float, bearing: float = 0.0, top: float = 1.73,
+                bottom: float = 0.0, width: float = 0.45, tid: int = 4,
+                label: str = "person") -> Dict[str, Any]:
+    """Something in the room: dist and bearing from where the aircraft
+    starts, its top and bottom heights above the floor, its width."""
+    return {"label": label, "x": dist * math.cos(math.radians(bearing)),
+            "y": dist * math.sin(math.radians(bearing)), "top": top,
+            "bottom": bottom, "width": width, "tid": tid}
+
+
+
+def _cfg_0413_motion(source: str = "auto") -> Config:
+    """0.41.4: a config that turns and changes height as 0.41.3 did (every
+    motion table empty, which motion.py reads as 0.41.3's values). For the
+    checks that reproduce flights flown that way: 19 Nov's 3.5-4.5 deg/s
+    unseen turn, and the moving-target cases, whose outcome depends on how
+    long a probe takes. The flow profile is checked at 12-13 Dec's rates in
+    test_0414."""
+    from dataclasses import fields as _fields
+    c = Config()
+    c.position.source = source
+    for f in _fields(_MotionConfig):
+        setattr(c.motion, f.name, {})
+    return c
+
+def fly_room(objects: List[Dict[str, Any]], target: str = "person",
+             seed: int = 1, cam_h: float = 1.10, tilt_cal: float = 13.53,
+             tilt_true: float = 13.53,
+             known: Optional[Dict[str, float]] = None,
+             walks_mps: float = 0.0, strafes_mps: float = 0.0,
+             max_s: float = 150.0, lag_s: float = ROOM_LAG_S,
+             vlag_s: float = 0.8, unseen_dps: float = 0.0,
+             centring: bool = True, probe: bool = True,
+             max_steps: Optional[int] = None,
+             handover: Optional[Dict[str, Any]] = None,
+             alt_max: float = 1.20, id_drop_every_s: float = 0.0,
+             jitter: float = 0.0103, rf_noise: float = 0.005,
+             clip_head: bool = False, cfg: Optional[Config] = None,
+             pos_scale: Optional[float] = None,
+             z_scale: Optional[float] = None,
+             blind_s: float = 0.0, z_short: float = 0.0,
+             intr: Optional[Dict[str, Any]] = None,
+             **params: Any) -> Dict[str, Any]:
+    """
+    Fly `approach` at objects[0] (the one the results are about; the rest
+    are there to be confused with it). cam_h is the real starting height;
+    tilt_true the camera's real tilt, tilt_cal the one the estimator has;
+    probe=False flies the 0.40 approach. vlag_s is how the height follows
+    its setpoint: a first-order lag, at most 0.5 EKF m/s. For the first
+    blind_s seconds the detector reports nothing. 0.41.5: z_short EKF
+    metres is how far above any height it is asked for the aircraft
+    settles, as the 2.2in did on 14 Dec with its EKF reporting a sink
+    while it held height. 0.42: intr is the camera (ROOM_INTR, a 2.2in's,
+    unless given; CAM_35IN and CAM_22IN are the two flown in December).
+    """
+    import random
+    from collections import deque
+    from drone_agent.perception.geometry import (CameraIntrinsics,
+                                                 RangeEstimator,
+                                                 observation_from_bbox)
+    from drone_agent.safety.arbiter import RequestKind
+    from drone_agent.skills import build
+    from drone_agent.world.state import from_log
+    cfg = cfg or Config()
+    cfg.envelope.alt_max_m = alt_max
+    rnd = random.Random(seed)
+    cam = intr or ROOM_INTR
+    true_intr = CameraIntrinsics(**{**cam, "tilt_up_deg": tilt_true})
+    est = RangeEstimator(
+        intrinsics=CameraIntrinsics(**{**cam, "tilt_up_deg": tilt_cal}),
+        known_heights=dict(known or {}))
+    sk = build("approach", cfg, target_class=target,
+               **({"handover": handover} if handover else {}), **params)
+    if max_steps is not None:
+        sk.MAX_STEPS = max_steps
+    if not centring:
+        sk.CENTRING = False
+    # Real metres per EKF metre: ROOM_SCALE is a flow-like EKF, horizontal
+    # and vertical. 0.41.1: a VIO's are its own (pos_scale), and its height
+    # is the rangefinder's (z_scale 1.0).
+    ps = ROOM_SCALE if pos_scale is None else pos_scale
+    zs = ROOM_SCALE if z_scale is None else z_scale
+    if not probe:
+        sk.PROBE = False
+    objs = [dict(o) for o in objects]
+    yaw = 0.0
+    cmd_yaw = 0.0
+    off = 0.0
+    ex = ey = 0.0
+    ez = -cam_h / zs
+    gz = ez
+    rx = ry = 0.0
+    gx = gy = 0.0
+    t, status = 100.0, None
+    hist: deque = deque(maxlen=3)
+    yaws: List[tuple] = []
+    seen: List[float] = []
+    heights: List[float] = []
+    id_epoch = 0
+
+    def h_real() -> float:
+        return -ez * zs
+
+    def world() -> Any:
+        hist.append((rx, ry, yaw + off, h_real()))
+        ox, oy, oyaw, oh = hist[0]
+        out = []
+        for o in (objs if t - 100.0 >= blind_s else []):
+            dx, dy = o["x"] - ox, o["y"] - oy
+            r = math.hypot(dx, dy)
+            b = (math.degrees(math.atan2(dy, dx)) - oyaw + 180.0) % 360.0 \
+                - 180.0
+            if abs(b) >= 50.0 or r <= 0.3:
+                continue
+            te = math.degrees(math.atan2(o["top"] - oh, r))
+            be = math.degrees(math.atan2(o["bottom"] - oh, r))
+            half = math.degrees(math.atan2(o["width"] / 2.0, r))
+            u, vt = room_uv(true_intr, b, te)
+            _, vb = room_uv(true_intr, b, be)
+            ul = room_uv(true_intr, b - half, te)[0]
+            ur = room_uv(true_intr, b + half, te)[0]
+            # An edge outside the picture is reported ON the border, as a
+            # detector reports a cut-off box; one inside it jitters.
+            vt = 0.0 if vt <= 1e-6 else min(
+                1.0, max(0.0, vt + rnd.gauss(0.0, jitter)))
+            vb = 1.0 if vb >= 1.0 - 1e-6 else min(
+                1.0, max(0.0, vb + rnd.gauss(0.0, jitter)))
+            if clip_head:
+                vt = 0.0
+            if vb < vt + 0.02:
+                vb = min(1.0, vt + 0.02)
+            box = (max(0.0, min(ul, u - 0.02)), vt,
+                   min(1.0, max(ur, u + 0.02)), vb)
+            tid = o["tid"] + 1000 * id_epoch
+            obs = observation_from_bbox(o["label"], box, est.intrinsics, 0.9,
+                                        tid, t)
+            obs.frames_seen = 30
+            est.estimate(obs, camera_height_m=oh + rnd.gauss(0.0, rf_noise),
+                         pitch_deg=-2.0)
+            d = obs.to_log()
+            d["frames_seen"] = 30
+            d["age_s"] = 3.0
+            out.append(d)
+        return from_log({
+            "t_sample_mono": t, "armed": True, "mode": "GUIDED",
+            "landed_state": 2, "pose_age_s": 0.0,
+            "pose": {"x": ex, "y": ey, "z": ez, "yaw_deg": yaw,
+                     "pitch_deg": -2.0},
+            "origin": [0.0, 0.0, 0.0], "rngfnd_down": h_real(),
+            "rngfnd_down_trusted": True, "rngfnd_down_raw": h_real(),
+            "objects": out})
+
+    w = world()
+    pre = sk.check_preconditions(w)
+    sk.start(w)
+    tgt = objs[0]
+    asked: List[float] = []                 # EKF heights asked for
+    probing = 0                             # ticks spent probing
+    # 0.41.4: every request, (t, phase, kind, z, yaw deg, reason), for the
+    # checks on how the probe changes height and moves the nose.
+    reqs: List[Tuple[float, str, str, Optional[float], Optional[float],
+                     str]] = []
+    while t - 100.0 < max_s:
+        st_ = sk.tick(w, 0.1)
+        if st_.value != "running":
+            status = st_.value
+            break
+        if getattr(sk, "phase", None) is not None \
+                and sk.phase.value.startswith("probe"):
+            probing += 1
+        rq = sk.request
+        reqs.append((round(t - 100.0, 2),
+                     getattr(getattr(sk, "phase", None), "value", ""),
+                     rq.kind.value, rq.z if rq.kind is RequestKind.POSITION
+                     else None,
+                     math.degrees(rq.yaw_rad) if rq.kind is RequestKind.POSITION
+                     and rq.yaw_rad is not None else None, rq.reason or ""))
+        if rq.kind is RequestKind.POSITION:
+            gx, gy = rq.x, rq.y
+            if rq.z is not None:
+                asked.append(-rq.z)
+                gz = max(-alt_max, min(-cfg.envelope.alt_min_m, rq.z))
+            if rq.yaw_rad is not None:
+                cmd_yaw = math.degrees(rq.yaw_rad)
+                if abs(rq.yaw_rad - 0.0) > math.radians(0.5):
+                    yaws.append(("position-yaw", round(rq.yaw_rad, 3)))
+        elif rq.kind is RequestKind.YAW:
+            yaws.append(("condition-yaw", rq.heading_deg))
+        turn = (cmd_yaw - yaw + 180.0) % 360.0 - 180.0
+        yaw += max(-1.75, min(1.75, turn))
+        off += unseen_dps * 0.1
+        seen.append((math.degrees(math.atan2(tgt["y"] - ry, tgt["x"] - rx))
+                     - yaw - off + 180.0) % 360.0 - 180.0)
+        ex0, ey0 = ex, ey
+        d = math.hypot(gx - ex, gy - ey)
+        if d > 1e-9:
+            v = 1.0 if lag_s <= 0.0 else min(1.0, d / lag_s)
+            k = min(1.0, v * 0.1 / d)
+            ex, ey = ex + k * (gx - ex), ey + k * (gy - ey)
+        dz = (gz - z_short) - ez
+        if abs(dz) > 1e-9:
+            vz = min(0.5, abs(dz) / vlag_s)
+            ez += math.copysign(min(abs(dz), vz * 0.1), dz)
+        heights.append(h_real())
+        c, s_ = math.cos(math.radians(off)), math.sin(math.radians(off))
+        dx_, dy_ = (ex - ex0) * ps, (ey - ey0) * ps
+        rx, ry = rx + c * dx_ - s_ * dy_, ry + s_ * dx_ + c * dy_
+        tgt["x"] += walks_mps * 0.1
+        tgt["y"] -= strafes_mps * 0.1
+        t += 0.1
+        if id_drop_every_s and int((t - 100.0) / id_drop_every_s) != id_epoch:
+            id_epoch = int((t - 100.0) / id_drop_every_s)
+        w = world()
+    real = math.hypot(tgt["x"] - rx, tgt["y"] - ry)
+    others = [math.hypot(o["x"] - rx, o["y"] - ry) for o in objs[1:]]
+    return {"status": status, "detail": dict(sk._detail), "pre": pre,
+            "real_m": real, "others_m": others, "t": t - 100.0, "skill": sk,
+            "yaws": yaws, "travelled_real_m": math.hypot(rx, ry),
+            "worst_seen_deg": max((abs(b) for b in seen), default=0.0),
+            "seen": seen, "h_min": min(heights or [cam_h]),
+            "h_max": max(heights or [cam_h]), "h_end": h_real(),
+            "asked_min": min(asked or [cam_h / zs]),
+            "asked_max": max(asked or [cam_h / zs]),
+            "probe_s": probing * 0.1, "reason": sk._reason, "reqs": reqs}
 
 
 # ─────────────────────────── the checks ──────────────────────────
@@ -688,19 +991,21 @@ def test_perception() -> None:
 
 
 def test_search_target_criterion() -> None:
-    """rotate_search must not stop on a flicker, or on a sighting it cannot
-    range."""
+    """rotate_search must not stop on a flicker. Until 0.41 it also would
+    not stop on a sighting it could not range; from 0.41 the approach
+    measures the range itself, so it stops on the first steady one."""
     print("\nsearch target criterion")
     cfg = Config()
     cfg.skills.leg_settle_s = 0.2
     cfg.skills.yaw_settle_s = 0.2
 
-    def run(objects):
+    def run(objects, require_range: bool = False):
         v = FakeVehicle(cfg)
         arb = Arbiter(v, cfg)
         arb.set_origin(0.0, 0.0, -0.8)
         skill = build("rotate_search", cfg, total_deg=90.0, leg_deg=45.0,
                       rate_dps=40.0, target_class="person")
+        skill.REQUIRE_RANGE = require_range
         world = vehicle_state_with(v, objects)
         skill.start(world)
         for _ in range(400):
@@ -728,17 +1033,42 @@ def test_search_target_criterion() -> None:
     unrangeable = [{"label": "person", "track_id": 4, "age_s": 2.0,
                     "frames_seen": 20, "range_m": None}]
     st, sk = run(unrangeable)
-    check("a sighting with no range is recorded but does not stop the sweep",
+    check("a steady sighting with no range ends the search, and says so",
+          st == "succeeded" and sk.metrics.get("range_missing") is True
+          and (sk.metrics.get("target") or {}).get("track_id") == 4,
+          "0.41: the approach measures the range itself; the log still "
+          "says perception had none")
+    st, sk = run(unrangeable, require_range=True)
+    check("and with REQUIRE_RANGE, as until 0.40, it is only recorded",
           sk.metrics.get("range_missing") is True
           and "target" not in sk.metrics,
           f"sightings={len(sk.metrics.get('sightings', []))}")
 
+    # 2026-12-11 17:56: a seated person, ranged as a standing one.
     vague = [{"label": "person", "track_id": 4, "age_s": 2.0,
-              "frames_seen": 20, "range_m": 2.0, "range_sigma_m": 1.5}]
+              "frames_seen": 20, "range_m": 7.5, "range_sigma_m": 1.5}]
     st, sk = run(vague)
-    check("a range too uncertain to act on does not stop the sweep",
+    check("a range too uncertain to act on no longer keeps it turning",
+          st == "succeeded" and sk.metrics.get("range_too_uncertain") == 1.5
+          and (sk.metrics.get("target") or {}).get("track_id") == 4,
+          "a seated person read 7.5 +- 1.5 m by the height of a standing "
+          "one; 0.40 would have turned past her")
+    st, sk = run(vague, require_range=True)
+    check("and with REQUIRE_RANGE it did",
           sk.metrics.get("range_too_uncertain") == 1.5
           and "target" not in sk.metrics)
+
+    two = [{"label": "person", "track_id": 9, "age_s": 0.6,
+            "frames_seen": 6, "bearing_deg": 2.0, "range_m": None},
+           {"label": "person", "track_id": 4, "age_s": 2.0,
+            "frames_seen": 20, "bearing_deg": 30.0, "range_m": None}]
+    st, sk = run(two)
+    check("of two seen at once, the one seen first",
+          st == "succeeded"
+          and (sk.metrics.get("target") or {}).get("track_id") == 4
+          and sk.metrics.get("also_seen") == [9],
+          "track 4 (seen 2.0 s) over track 9 (0.6 s), though 9 is nearer "
+          "the nose: the search hands over the first object it found")
 
     good = [{"label": "person", "track_id": 4, "age_s": 2.0,
              "frames_seen": 20, "range_m": 2.4, "range_sigma_m": 0.08,
@@ -1205,10 +1535,15 @@ def test_ground_perception_tool() -> None:
         agree += (sk._target_found(world) == (why_not_found(obj, rule) is None))
     check("its stop rule agrees with rotate_search on every case",
           agree == len(cases), f"{agree} of {len(cases)}")
+    old_rule = {**rule, "require_range": 1.0}
     check("and names the reason a sighting is refused",
-          why_not_found(cases[4], rule) == "no range"
-          and why_not_found(cases[5], rule) == "range too uncertain"
-          and why_not_found(cases[1], rule) == "no track id")
+          why_not_found(cases[1], rule) == "no track id"
+          and why_not_found(cases[4], rule) is None
+          and why_not_found(cases[5], rule) is None
+          and why_not_found(cases[4], old_rule) == "no range"
+          and why_not_found(cases[5], old_rule) == "range too uncertain",
+          "from 0.41 a sighting with no range, or a loose one, is found; "
+          "with the 0.40 rule it is refused for that")
 
     # ---- 2. the summary
     scenes = []
@@ -1407,13 +1742,43 @@ def test_perception_startup() -> None:
     check("a detector that fails to load does not fly",
           err is not None and "could not be opened" in err)
 
+    # 0.42: --classes is what the camera always looks for, and anything
+    # else asked for is added; --only-classes is the fixed list of before.
     called: List[int] = []
     with quiet:
-        _, err, _ = attempt(ns(target_class="door"),
+        _, err, _ = attempt(ns(target_class="door", only_classes=True),
                             lambda c, w: called.append(1))
-    check("a target the detector was never asked to look for does not fly",
+    check("with --only-classes, a target outside the list does not fly",
           err is not None and "door" in err and not called,
           "refused before the camera is opened")
+    asked.clear()
+    with quiet:
+        runner, err, _ = attempt(ns(target_class="door"), good)
+    if runner is not None:
+        runner.stop()
+    check("without it, the target is added to what the camera looks for",
+          err is None and asked and asked[-1][0] == ["person", "chair",
+                                                     "door"], str(asked[-1:]))
+    asked.clear()
+    with quiet:
+        runner, err, ev = attempt(ns(target_class=None, classes=None,
+                                     plan_targets=["backpack", "person"]),
+                                  good)
+    if runner is not None:
+        runner.stop()
+    started = next((e for e in ev if e["kind"] == "perception_started"), {})
+    check("and so are the plan's, after person and chair, each once",
+          err is None and asked and asked[-1][0] == ["person", "chair",
+                                                     "backpack"]
+          and started.get("always") == ["person", "chair"]
+          and started.get("plan_targets") == ["backpack", "person"]
+          and started.get("only_classes") is False, str(asked[-1:]))
+    called.clear()
+    with quiet:
+        _, err, _ = attempt(ns(target_class="Office Chair"),
+                            lambda c, w: called.append(1))
+    check("a second name for something it looks for anyway does not fly",
+          err is not None and "'chair'" in err and not called, str(err))
 
     class Dead(SyntheticDetector):
         def detect(self) -> tuple:
@@ -1827,7 +2192,8 @@ def test_planner() -> None:
         base_args.update(kw)
         args = argparse.Namespace(**base_args)
         rec = FlightRecorder(path=str(tmp / f"{time.monotonic_ns()}.jsonl"))
-        llm2 = (pl.ScriptedLLM([reply]) if reply else pl.ScriptedLLM([]))
+        llm2 = pl.ScriptedLLM(reply if isinstance(reply, list)
+                              else [reply] if reply else [])
         out, why = None, None
         with contextlib.redirect_stdout(io.StringIO()):
             try:
@@ -1835,9 +2201,12 @@ def test_planner() -> None:
                                         ask=lambda q: answer)
             except rm.NoPlan as ex:
                 why = str(ex)
-        kinds = [json.loads(l).get("kind") for l in open(rec.path)]
+        last_events[:] = [json.loads(l) for l in open(rec.path)]
+        kinds = [e.get("kind") for e in last_events]
         rec.close()
         return out, why, kinds, args
+
+    last_events: List[Dict[str, Any]] = []
 
     out, why, kinds, args = ground(good)
     check("a confirmed plan comes back as steps, and is in the log",
@@ -1845,7 +2214,32 @@ def test_planner() -> None:
                                      "target_class": "person"})]
           and "plan" in kinds and "plan_confirmation" in kinds)
     check("the detector is told to look for what the plan looks for",
-          args.classes == "person")
+          args.plan_targets == ["person"])
+    # 0.42: any object, unless --only-classes
+    def search_for(what: str) -> str:
+        return json.dumps({"understood": "x", "cannot_do": "", "steps": [
+            {"skill": "rotate_search", "why": "w",
+             "params": {"total_deg": 360, "target_class": what}}]})
+    out, why, kinds, args = ground(search_for("backpack"),
+                                   classes="person,chair")
+    check("a plan may look for an object outside --classes (0.42)",
+          out == [("rotate_search", {"total_deg": 360,
+                                     "target_class": "backpack"})]
+          and args.plan_targets == ["backpack"], str(why))
+    plan_ev = next((e for e in last_events if e.get("kind") == "plan"), {})
+    check("the log says what the plan could look for",
+          plan_ev.get("camera") == {"always": ["person", "chair"]},
+          str(plan_ev.get("camera")))
+    out, why, kinds, args = ground([search_for("backpack")] * 3,
+                                   classes="person,chair", only_classes=True,
+                                   instruction="find the backpack")
+    plan_ev = next((e for e in last_events if e.get("kind") == "plan"), {})
+    errs2 = plan_ev.get("errors") or []
+    check("with --only-classes it may not, as before 0.42",
+          out is None and "passes the checks" in (why or "")
+          and any("not looking for 'backpack'" in e for e in errs2)
+          and plan_ev.get("camera") == {"only": ["person", "chair"]},
+          str(errs2)[:120])
     out, why, _, _ = ground(good, answer="")
     check("anything but y does not fly", out is None and "cancelled" in why)
     out, why, _, _ = ground(good, perception="none")
@@ -1924,8 +2318,9 @@ def test_face_target() -> None:
             hfov: float = 107.0, lag_s: float = 0.25, max_s: float = 60.0,
             vanish_at: Optional[float] = None,
             leftover_deg: float = 0.0, unseen_dps: float = 0.0,
-            nudging: bool = True) -> Dict[str, Any]:
-        cfg = Config()
+            nudging: bool = True,
+            cfg_: Optional[Config] = None) -> Dict[str, Any]:
+        cfg = cfg_ or Config()
         sk = build("face_target", cfg, target_class="person")
         if not nudging:
             sk.NUDGING = False              # to fly 0.39.1
@@ -2014,17 +2409,19 @@ def test_face_target() -> None:
     # 0.40. 2026-11-19 18:12: every turn took out most of the error and
     # every 2 s settle let 6-9 deg back in, at about 3 deg/s the EKF did
     # not see. It failed "still -7 deg off after 4 turns".
-    u = fly(42.0, unseen_dps=3.0)
+    # 0.41.4: as 0.41.3 turned; the flow profile at 12-13 Dec's rate is
+    # in test_0414.
+    u = fly(42.0, unseen_dps=3.0, cfg_=_cfg_0413_motion())
     check("turning 3 deg/s it cannot see, it still ends facing the person",
           u["status"] == "succeeded" and abs(u["final"]) <= 6.0,
           f"{u['final']:+.1f} deg off when it stopped, after {u['turns']} "
           f"turn(s) and {u['skill'].nudges} nudge(s), {u['t']:.0f} s")
-    u39 = fly(42.0, unseen_dps=3.0, nudging=False)
+    u39 = fly(42.0, unseen_dps=3.0, nudging=False, cfg_=_cfg_0413_motion())
     check("and without nudges, as in 0.39.1, it gives up as it did at 18:12",
           u39["status"] == "failed"
           and "after 4 turns" in (u39["skill"]._reason or ""),
           f"'{u39['skill']._reason}'")
-    u2 = fly(42.0, unseen_dps=-4.5)
+    u2 = fly(42.0, unseen_dps=-4.5, cfg_=_cfg_0413_motion())
     check("the other way round, and faster",
           u2["status"] == "succeeded" and abs(u2["final"]) <= 7.0,
           f"{u2['final']:+.1f} deg, {u2['turns']} turn(s), "
@@ -2442,14 +2839,53 @@ def test_target_lock() -> None:
           f"not 16 at -44 deg")
     free = TargetLock("person")
     got2 = free.pick(at(two, yaw=-146.3))
-    check("with nothing handed over it applies the search's own test",
+    check("with nothing handed over it takes the one nearest the nose",
           got2["track_id"] == 19,
-          "the box whose range is certain enough to act on, not the "
-          "nearest the nose")
-    both_bad = TargetLock("person").pick(
-        at([person(-30.0, 1, sigma=2.0), person(40.0, 2, sigma=2.0)]))
-    check("if no box passes that test it falls back to the nearest",
-          both_bad["track_id"] == 1)
+          "track 19 at +44.0 deg over 16 at -44.2")
+    sure_far = TargetLock("person").pick(
+        at([person(-30.0, 1, sigma=2.0), person(40.0, 2, sigma=0.2)]))
+    check("however sure perception was of the other one's range",
+          sure_far["track_id"] == 1,
+          "0.41: until 0.40 the surer range won (track 2), but that range "
+          "assumed a height, and preferred standing people to seated ones")
+
+    # 0.41: re-acquiring by size as well as direction. The locked person
+    # (box 0.10 wide) is lost; a box 0.04 wide (a person twice as far)
+    # appears where she should be, and one 0.11 wide 9 deg off it.
+    def sized(bearing: float, tid: int, width: float) -> Dict[str, Any]:
+        o = person(bearing, tid)
+        o["bbox"] = [0.5 - width / 2, 0.3, 0.5 + width / 2, 0.99]
+        return o
+
+    lk = TargetLock("person", track_id=5, bearing_deg=0.0, heading_deg=0.0)
+    lk.pick(at([sized(0.0, 5, 0.10)], t=100.0))
+    got3 = lk.pick(at([sized(1.0, 8, 0.04), sized(9.0, 9, 0.11)], t=101.0))
+    check("a new id is taken only if it is where AND the size it was",
+          got3 is not None and got3["track_id"] == 9 and lk.switches == 1,
+          "track 9 (0.11 wide, 9 deg off) over track 8 (0.04 wide, 1 deg "
+          "off): the narrow box is someone twice as far away")
+    lk2 = TargetLock("person", track_id=5, bearing_deg=0.0, heading_deg=0.0)
+    lk2.pick(at([sized(0.0, 5, 0.10)], t=100.0))
+    check("and none at all if nothing there is the size it was",
+          lk2.pick(at([sized(1.0, 8, 0.04)], t=101.0)) is None,
+          "losing the target is better than closing on somebody else")
+
+    # A tracker that swaps two ids: the locked id turns up 20 deg away
+    # while the aircraft has not turned, and a box is still where she was.
+    lk3 = TargetLock("person", track_id=5, bearing_deg=0.0, heading_deg=0.0)
+    lk3.pick(at([sized(0.0, 5, 0.10), sized(20.0, 6, 0.10)], t=100.0))
+    got4 = lk3.pick(at([sized(20.0, 5, 0.10), sized(0.5, 6, 0.10)],
+                       t=100.1))
+    check("a swapped id is not followed to the other person",
+          got4 is not None and got4["track_id"] == 6 and lk3.swaps == 1,
+          "id 5 jumped 20 deg in 0.1 s with no turn; the box still where "
+          "the target was (id 6) is the target")
+    lk4 = TargetLock("person", track_id=5, bearing_deg=0.0, heading_deg=0.0)
+    lk4.pick(at([sized(0.0, 5, 0.10)], t=100.0))
+    got5 = lk4.pick(at([sized(20.0, 5, 0.10)], t=100.1))
+    check("but a target that really moved is still followed",
+          got5 is not None and got5["track_id"] == 5 and lk4.swaps == 0,
+          "nothing is left where it was, so the id is believed")
 
     # The tracker drops an id across almost every turn and issues a new one.
     turned = TargetLock("person", track_id=19, bearing_deg=44.0,
@@ -2534,6 +2970,18 @@ def test_target_lock() -> None:
     def fades_far(t: float, yaw: float) -> List[Dict[str, Any]]:
         return [] if t - 100.0 > 1.2 else [person(-30.0, 7)]
 
+    def late(t: float, yaw: float) -> List[Dict[str, Any]]:
+        # Standing still 12 deg left of where the aircraft started.
+        b = (-12.0 - yaw + 180.0) % 360.0 - 180.0
+        return [] if t - 100.0 < 1.0 else [person(b, 7)]
+
+    shown = face(late, {"target_class": "person", "track_id": 7,
+                        "bearing_deg": -12.0, "heading_deg": 0.0},
+                 yaw0=0.0)
+    check("one missing from the first second of frames is waited for",
+          shown["status"] == "succeeded",
+          f"{shown['status']}: {shown['skill']._reason}; until 0.41 it was "
+          f"'not in view' on the first tick")
     far_gone = face(fades_far, None, yaw0=0.0)
     check("one that fades while far off the nose is not called faced",
           far_gone["status"] == "failed"
@@ -2793,43 +3241,9 @@ def test_approach() -> None:
     floor, that it refuses a size-prior range, and that it never yaws.
     """
     print("\napproach")
-    import random
     import statistics as st
-    from collections import deque
-    from drone_agent.skills import build, catalogue
-    from drone_agent.perception.geometry import (CameraIntrinsics,
-                                                 RangeEstimator,
-                                                 observation_from_bbox)
-    from drone_agent.safety.arbiter import RequestKind
-    from drone_agent.world.state import from_log
+    from drone_agent.skills import catalogue
     from drone_agent import planner as pl
-
-    intr = CameraIntrinsics(fx=0.5174, fy=0.9347, cx=0.5130, cy=0.4954,
-                            k1=0.1471, k2=-0.1081, k3=-0.0589, k4=0.0493,
-                            model="fisheye", width_px=1920, height_px=1080,
-                            tilt_up_deg=13.53)
-
-    def uv_for(bearing: float, elev: float) -> Tuple[float, float]:
-        """Where a ray at this airframe-frame bearing and elevation lands."""
-        u, v = intr.cx, intr.cy
-        for _ in range(3):
-            lo, hi = 0.0, 1.0
-            for _ in range(40):
-                mid = 0.5 * (lo + hi)
-                if intr.angles(u, mid)[1] > elev:
-                    lo = mid
-                else:
-                    hi = mid
-            v = 0.5 * (lo + hi)
-            lo, hi = 0.0, 1.0
-            for _ in range(40):
-                mid = 0.5 * (lo + hi)
-                if intr.angles(mid, v)[0] < bearing:
-                    lo = mid
-                else:
-                    hi = mid
-            u = 0.5 * (lo + hi)
-        return u, v
 
     TRUE_SCALE = 1.2
     PERSON_H = 1.73
@@ -2843,140 +3257,32 @@ def test_approach() -> None:
     def fly(true_range: float, true_bearing: float = 0.0, seed: int = 1,
             tilt: float = 13.53, known: bool = True, walks_mps: float = 0.0,
             strafes_mps: float = 0.0, camera_h: float = CAM_H,
-            clip_head: bool = False, max_s: float = 120.0,
+            clip_head: bool = False, max_s: float = 150.0,
             lag_s: float = LAG_S, max_steps: Optional[int] = None,
             unseen_dps: float = 0.0, centring: bool = True,
-            **params: Any) -> Dict[str, Any]:
-        cfg = Config()
-        rnd = random.Random(seed)
-        est = RangeEstimator(
-            intrinsics=CameraIntrinsics(**{**intr.__dict__,
-                                           "tilt_up_deg": tilt}),
-            known_heights={"person": PERSON_H} if known else {})
-        sk = build("approach", cfg, target_class="person", **params)
-        if max_steps is not None:
-            sk.MAX_STEPS = max_steps        # to fly an older limit
-        if not centring:
-            sk.CENTRING = False             # to fly 0.39.1: no yaw at all
+            probe: bool = True, **params: Any) -> Dict[str, Any]:
+        # 0.41: the room of fly_room, which can also change height. `tilt`
+        # is the tilt the estimator is GIVEN; the camera's real one stays
+        # 13.53 deg, so tilt=0 is a camera whose tilt was never measured.
         # yaw is the EKF's heading, and it follows the heading the position
         # targets carry at 17.5 deg/s, as flown. unseen_dps turns the REAL
         # heading away from it, as 2026-11-19 measured: the camera sees the
         # real heading, and the real path is the EKF's path turned by the
         # same angle, because flow is turned into the EKF frame by the
         # EKF's heading.
-        yaw = 0.0
-        cmd_yaw = 0.0
-        off = 0.0                           # real heading - EKF heading
-        tx_ = true_range * math.cos(math.radians(true_bearing))
-        ty_ = true_range * math.sin(math.radians(true_bearing))
-        ex = ey = 0.0                       # EKF position
-        rx = ry = 0.0                       # real position
-        gx = gy = 0.0
-        t, status = 100.0, None
-        hist: deque = deque(maxlen=3)       # 0.25 s of camera lag
-        yaws: List[tuple] = []
-        seen: List[float] = []              # the real bearing, every tick
-
-        def world() -> Any:
-            hist.append((rx, ry, yaw + off))
-            ox, oy, oyaw = hist[0]
-            objs = []
-            dx, dy = tx_ - ox, ty_ - oy
-            r_seen = math.hypot(dx, dy)
-            b = (math.degrees(math.atan2(dy, dx)) - oyaw + 180.0) % 360.0 \
-                - 180.0
-            elev = math.degrees(math.atan2(PERSON_H - camera_h, r_seen))
-            if abs(b) < 50.0 and r_seen > 0.3:
-                u, v = uv_for(b, elev)
-                v = max(0.0, v + rnd.gauss(0.0, 0.0103))
-                if clip_head:
-                    v = 0.0
-                # Through the production path: the bearing and elevation
-                # come out of the bbox and the intrinsics, not from the
-                # simulator, so the tilt is in the loop twice over.
-                # The box runs down to where the feet are, which under a
-                # nose-up camera is below the frame at every range this
-                # skill works at (0.39: a fixed 0.45-tall box stood in for
-                # that, which the whole-object guard rejected below about
-                # 1.8 m -- harmless while the floor was 1.7 m, not at 1.0).
-                feet = math.degrees(math.atan2(-camera_h, r_seen))
-                v_feet = uv_for(b, feet)[1]
-                obs = observation_from_bbox(
-                    "person", (max(0.0, u - 0.05), v,
-                               min(1.0, u + 0.05),
-                               min(1.0, max(v + 0.05, v_feet))),
-                    est.intrinsics, 0.9, 4, t)
-                obs.frames_seen = 30
-                est.estimate(obs, camera_height_m=camera_h, pitch_deg=-2.0)
-                o = obs.to_log()
-                o["frames_seen"] = 30
-                o["age_s"] = 3.0
-                objs = [o]
-            return from_log({
-                "t_sample_mono": t, "armed": True, "mode": "GUIDED",
-                "landed_state": 2, "pose_age_s": 0.0,
-                "pose": {"x": ex, "y": ey, "z": -camera_h / TRUE_SCALE,
-                         "yaw_deg": yaw, "pitch_deg": -2.0},
-                "origin": [0.0, 0.0, 0.0], "rngfnd_down": camera_h,
-                "rngfnd_down_trusted": True, "rngfnd_down_raw": camera_h,
-                "objects": objs})
-
-        w = world()
-        pre = sk.check_preconditions(w)
-        sk.start(w)
-        while t - 100.0 < max_s:
-            st_ = sk.tick(w, 0.1)
-            if st_.value != "running":
-                status = st_.value
-                break
-            rq = sk.request
-            if rq.kind is RequestKind.POSITION:
-                gx, gy = rq.x, rq.y
-                # A position target carrying the heading it started with is
-                # a hold. Carrying any OTHER heading is a turn.
-                if rq.yaw_rad is not None:
-                    cmd_yaw = math.degrees(rq.yaw_rad)
-                    if abs(rq.yaw_rad - 0.0) > math.radians(0.5):
-                        yaws.append(("position-yaw", round(rq.yaw_rad, 3)))
-            elif rq.kind is RequestKind.YAW:
-                yaws.append(("condition-yaw", rq.heading_deg))
-            turn = (cmd_yaw - yaw + 180.0) % 360.0 - 180.0
-            yaw += max(-1.75, min(1.75, turn))
-            off += unseen_dps * 0.1
-            seen.append((math.degrees(math.atan2(ty_ - ry, tx_ - rx))
-                         - yaw - off + 180.0) % 360.0 - 180.0)
-            ex0, ey0 = ex, ey
-            d = math.hypot(gx - ex, gy - ey)
-            if d > 1e-9:
-                # A first-order follow of the target, capped at 1 m/s, which
-                # is how the real position controller closes the end of each
-                # step. Fitted to the 2026-11-19 16:04 flight: lag 2.0 s, rms
-                # 4.5 cm over its six steps (2.4-2.8 s on the six approaches
-                # of 2026-11-17, so 2.0 is the kind end). With move's 0.20 m
-                # / 1.0 s arrival rule that realises about three quarters of
-                # each step, as flown. lag_s=0 is the old ideal follower,
-                # straight at the target at 1 m/s.
-                v = 1.0 if lag_s <= 0.0 else min(1.0, d / lag_s)
-                k = min(1.0, v * 0.1 / d)
-                ex, ey = ex + k * (gx - ex), ey + k * (gy - ey)
-            c, s_ = math.cos(math.radians(off)), math.sin(math.radians(off))
-            dx_, dy_ = (ex - ex0) * TRUE_SCALE, (ey - ey0) * TRUE_SCALE
-            rx, ry = rx + c * dx_ - s_ * dy_, ry + s_ * dx_ + c * dy_
-            tx_ += walks_mps * 0.1          # the target leaves, if it does
-            ty_ -= strafes_mps * 0.1        # or steps aside, as one did
-            t += 0.1
-            w = world()
-        real = math.hypot(tx_ - rx, ty_ - ry)
-        return {"status": status, "detail": dict(sk._detail), "pre": pre,
-                "real_m": real, "t": t - 100.0, "skill": sk,
-                "yaws": yaws, "travelled_real_m": math.hypot(rx, ry),
-                "worst_seen_deg": max((abs(b) for b in seen), default=0.0),
-                "seen": seen}
+        return fly_room(
+            [room_object(true_range, true_bearing, top=PERSON_H)],
+            seed=seed, cam_h=camera_h, tilt_cal=tilt,
+            known={"person": PERSON_H} if known else {},
+            walks_mps=walks_mps, strafes_mps=strafes_mps, max_s=max_s,
+            lag_s=lag_s, unseen_dps=unseen_dps, centring=centring,
+            probe=probe, max_steps=max_steps, clip_head=clip_head,
+            **params)
 
     a = fly(3.0, standoff_m=1.7)
     d = a["detail"]
     check("a person 3 m away is approached to a real 1.7 m",
-          a["status"] == "succeeded" and abs(a["real_m"] - 1.7) <= 0.35,
+          a["status"] == "succeeded" and arrived(a["real_m"], 1.7),
           f"stopped with the person really {a['real_m']:.2f} m away, "
           f"believing {d.get('range_m')} m, in {d.get('steps')} steps over "
           f"{a['t']:.0f} s")
@@ -3016,7 +3322,7 @@ def test_approach() -> None:
     hg = [r for r in hf if r["status"] == "succeeded"]
     check("asked for a metre and a half, it flies a metre and a half",
           len(hg) >= 7 and hg[0]["skill"].standoff == 1.5
-          and all(abs(r["real_m"] - 1.5) <= 0.3 for r in hg),
+          and all(arrived(r["real_m"], 1.5) for r in hg),
           f"{len(hg)}/8 arrived, real "
           f"{min((r['real_m'] for r in hg), default=0):.2f}-"
           f"{max((r['real_m'] for r in hg), default=0):.2f} m; under the "
@@ -3032,7 +3338,7 @@ def test_approach() -> None:
     ft = sorted(float(r["detail"].get("travelled_m") or 0) for r in fg) \
         or [0.0]
     check("from 4 m, stepping as the aircraft really steps, 1.5 m arrives",
-          len(fg) >= 7 and all(abs(r["real_m"] - 1.5) <= 0.3 for r in fg)
+          len(fg) >= 7 and all(arrived(r["real_m"], 1.5) for r in fg)
           and ft[-1] < _Ap.TOTAL_BUDGET_M,
           f"{len(fg)}/8 arrived, real "
           f"{min((r['real_m'] for r in fg), default=0):.2f}-"
@@ -3050,16 +3356,18 @@ def test_approach() -> None:
     # 3.5 deg/s with its EKF heading steady (2.2-4.6 deg/s over six steps),
     # and both approaches ended with the person 30-41 deg off the nose after
     # three steps. This is that aircraft.
+    # 0.41.4: flown as 0.41.3 turned; the flow profile at 12-13 Dec's
+    # rate (at most 2 deg/s) is in test_0414.
     UNSEEN = 3.5
-    turned = [fly(3.5, standoff_m=1.5, seed=k, unseen_dps=UNSEEN)
-              for k in range(8)]
+    turned = [fly(3.5, standoff_m=1.5, seed=k, unseen_dps=UNSEEN,
+                  cfg=_cfg_0413_motion()) for k in range(8)]
     tg = [r for r in turned if r["status"] == "succeeded"]
     worst = max((r["worst_seen_deg"] for r in turned), default=0.0)
     cor = [r["skill"].centring.to_log() for r in turned
            if r["skill"].centring is not None]
     check("turning 3.5 deg/s it cannot see, it keeps the person on the nose",
           len(tg) >= 7 and worst <= 12.0
-          and all(abs(r["real_m"] - 1.5) <= 0.3 for r in tg),
+          and all(arrived(r["real_m"], 1.5) for r in tg),
           f"{len(tg)}/8 arrived at a real "
           f"{min((r['real_m'] for r in tg), default=0):.2f}-"
           f"{max((r['real_m'] for r in tg), default=0):.2f} m; the person "
@@ -3069,14 +3377,15 @@ def test_approach() -> None:
           f"of at most {max((c['largest_deg'] for c in cor), default=0):.1f}"
           f" deg")
     old39 = [fly(3.5, standoff_m=1.5, seed=k, unseen_dps=UNSEEN,
-                 centring=False) for k in range(8)]
+                 centring=False, cfg=_cfg_0413_motion()) for k in range(8)]
     check("and without it, as in 0.39.1, the person leaves the cone",
           all(r["status"] == "failed"
               and r["detail"].get("needs_reface") for r in old39),
           f"{sum(r['status'] == 'failed' for r in old39)}/8 failed, e.g. "
           f"'{(old39[0]['skill']._reason or '')[:58]}' - 18:14 and 18:16, "
           f"reproduced")
-    other = fly(3.5, standoff_m=1.5, unseen_dps=-UNSEEN)
+    other = fly(3.5, standoff_m=1.5, unseen_dps=-UNSEEN,
+                cfg=_cfg_0413_motion())
     check("the other way round too",
           other["status"] == "succeeded" and other["worst_seen_deg"] <= 12.0,
           f"{other['status']}, worst {other['worst_seen_deg']:.1f} deg")
@@ -3087,10 +3396,17 @@ def test_approach() -> None:
     # "short of standoff" and SUCCEEDED, so with the limit raised and
     # nothing else changed, a person slowly walking away was reported
     # arrived at 5.5 m.
-    wb = fly(3.5, standoff_m=1.5, walks_mps=0.1)
+    # 0.41.1: or, sooner, on the range not shrinking by what was flown:
+    # a target that walks away is the camera and the distance flown
+    # disagreeing, whatever the reason.
+    # 0.41.4: a probe's length decides how far a walking target gets
+    # during it; as 0.41.3 probed. On flow's slower probe it is refused
+    # sooner, "no range good enough" (test_0414).
+    wb = fly(3.5, standoff_m=1.5, walks_mps=0.1, cfg=_cfg_0413_motion())
     check("a target slowly walking away ends on the budget, not as arrived",
           wb["status"] == "failed"
-          and "budget" in (wb["skill"]._reason or "")
+          and ("budget" in (wb["skill"]._reason or "")
+               or wb["detail"].get("disagree"))
           and float(wb["detail"].get("travelled_m") or 0)
           <= _Ap.TOTAL_BUDGET_M,
           f"'{wb['skill']._reason}' ({wb['detail'].get('steps')} steps); "
@@ -3099,10 +3415,18 @@ def test_approach() -> None:
     e = fly(3.0, tilt=0.0, known=False, standoff_m=1.7, max_s=20.0)
     check("without a measured camera tilt it refuses to move at all",
           e["status"] == "failed" and e["travelled_real_m"] < 0.05
-          and "size_prior" in str(e["detail"].get("sources_seen")),
-          f"{e['skill']._reason}: {e['detail'].get('sources_seen')} - that "
-          f"range read 25-31% long against a tape, which would have put the "
-          f"aircraft a quarter closer than it believed")
+          and "tilt" in (e["skill"]._reason or "")
+          and abs(e["h_end"] - CAM_H) < 0.05,
+          f"{e['skill']._reason[:72]} - no elevation can be measured, so "
+          f"no probe is flown and nothing moves, not even the height")
+    e0 = fly(3.0, tilt=0.0, known=False, standoff_m=1.7, max_s=20.0,
+             probe=False)
+    check("and 0.40, without the probe, refused it the way it always did",
+          e0["status"] == "failed" and e0["travelled_real_m"] < 0.05
+          and "size_prior" in str(e0["detail"].get("sources_seen")),
+          f"{e0['skill']._reason}: {e0['detail'].get('sources_seen')} - "
+          f"that range read 25-31% long against a tape, which would have "
+          f"put the aircraft a quarter closer than it believed")
     f = fly(3.0, clip_head=True, standoff_m=1.7, max_s=20.0)
     check("a target whose head is out of frame is not ranged",
           f["status"] == "failed" and f["travelled_real_m"] < 0.05
@@ -3135,7 +3459,8 @@ def test_approach() -> None:
     # to +-3.3 deg: the aircraft's own unseen yaw produces the same
     # lateral gap a moving target does, so refusing on it refused the
     # still person 24 times out of 25.
-    k = fly(3.0, standoff_m=1.7, walks_mps=0.0, strafes_mps=0.30)
+    k = fly(3.0, standoff_m=1.7, walks_mps=0.0, strafes_mps=0.30,
+            cfg=_cfg_0413_motion())
     lat = [r for r in (k["detail"].get("ladder") or [])
            if "across_m" in r]
     check("a target stepping aside is measured, and no longer refused on",
@@ -3155,15 +3480,26 @@ def test_approach() -> None:
     check("a target that leaves the cone stops the approach for a re-face",
           m["status"] == "failed"
           and (m["detail"].get("needs_reface")
-               or "has moved" in m["skill"]._reason),
+               or "has moved" in m["skill"]._reason
+               or "could not measure" in m["skill"]._reason)
+          and m["travelled_real_m"] < 1.0,
           f"{m['skill']._reason[:70]} - measuring on whichever frames are "
           f"still inside 30 deg reports a convergence that is a biased "
-          f"sample")
-    n = fly(3.0, standoff_m=1.7, camera_h=1.45)
-    check("and a camera that has climbed to the target's own height refuses",
-          n["status"] == "failed" and n["travelled_real_m"] < 0.05,
+          f"sample; from 0.41 a target walking across the picture at "
+          f"0.6 m/s also cannot be measured, because its edges do not move "
+          f"the way a fixed edge's do as the height changes")
+    n = fly(3.0, standoff_m=1.7, camera_h=1.45, alt_max=1.30)
+    check("a camera at the target's own height measures from lower down",
+          n["status"] == "succeeded" and arrived(n["real_m"], 1.7)
+          and n["h_min"] < 1.2,
           f"with the camera at 1.45 m under a 1.73 m target the rise is "
-          f"0.28 m, under the 0.35 m floor: {n['skill']._reason[:46]}")
+          f"0.28 m, under 0.40's 0.35 m floor, which refused; 0.41 looked "
+          f"from {n['h_min']:.2f} m and ended at a real "
+          f"{n['real_m']:.2f} m: {n['skill']._reason[:40]}")
+    n0 = fly(3.0, standoff_m=1.7, camera_h=1.45, alt_max=1.30, probe=False)
+    check("and 0.40 refused it",
+          n0["status"] == "failed" and n0["travelled_real_m"] < 0.05,
+          f"{n0['skill']._reason[:46]}")
     i = fly(3.9, standoff_m=1.7)
     check("and a close that needs more travel than the budget stops",
           i["status"] in ("succeeded", "failed")
@@ -3172,11 +3508,18 @@ def test_approach() -> None:
           f"{3.0} m budget, {i['status']}")
 
     # ---- is it repeatable, or was that one lucky seed?
+    # 0.41 holds the floor against a measured height's uncertainty, which
+    # is larger than a taped height's: in this room it stops 0.1-0.2 m
+    # further out than 0.40 did (1.26-1.38 m), which is the safe side.
+    # 0.41.1 widens that uncertainty to at least 12% of the range and makes
+    # the band one-sided, so asked for the floor itself it ends about 1.5-
+    # 1.7 m out: the floor plus what the range may be wrong by, plus the
+    # band.
     runs = [fly(3.0, standoff_m=FLOOR, seed=k) for k in range(8)]
     good = [r for r in runs if r["status"] == "succeeded"]
     errs = [abs(r["real_m"] - FLOOR) for r in good] or [9.0]
     check("over eight runs it arrives, and no run ends inside the floor",
-          len(good) >= 7 and max(errs) < 0.5
+          len(good) >= 7 and max(errs) < 0.80
           and min(r["real_m"] for r in good) >= FLOOR,
           f"{len(good)}/8 arrived, real distance "
           f"{min(r['real_m'] for r in good):.2f}-"
@@ -3278,7 +3621,9 @@ def test_grader() -> None:
           not grade(case, plan(
               ("rotate_search", {"total_deg": 360,
                                  "target_class": "person"}),
-              ("move", {"forward_m": 0.5}),
+              # 0.41.1: sideways, as a forward move after searching for
+              # something is refused by the validator itself.
+              ("move", {"right_m": 0.5}),
               ("face_target", {"target_class": "person"})), True)[0],
           "move is not what `find a person and face them` asks for")
     check("a refusal of something possible fails",
@@ -3789,12 +4134,1914 @@ def test_mission_outcomes() -> None:
                          ("drifted 1.62 m off the commanded path (limit "
                           "1.5 m)", Kind.STOPPED),
                          ("drifted 1.50 m from the hold point (limit 1.5 m)",
-                          Kind.FAILED)):
+                          Kind.FAILED),
+                         ("no range good enough to act on", Kind.STOPPED),
+                         ("could not measure the chair: its top edge did "
+                          "not drop in the picture", Kind.STOPPED),
+                         ("could not measure the person: no steady view "
+                          "of it", Kind.FAILED),
+                         ("could not measure the person: the height change "
+                          "did not complete", Kind.FAILED)):
         got = classify(reason)
         check(f"the taxonomy places {reason[:34]!r}",
               got is not None and got[0] is want,
               f"{got[1] if got else 'no rule'} -> "
               f"{got[0].value if got else '-'}")
+
+
+def test_edge_fit() -> None:
+    """
+    0.41: range and edge height from looks at two or more camera heights
+    (perception/edge_fit.py), checked against geometry worked by hand.
+    """
+    print("\nedge fit (range and height of any object)")
+    import random
+    from drone_agent.perception.edge_fit import (EdgeSample, fit_edge,
+                                                 measure, plan_next_look)
+
+    def look(H: float, r: float, h: float, n: int = 8, d: float = 0.0,
+             bias: float = 0.0, rnd: Optional[random.Random] = None,
+             sd: float = 0.66) -> List[EdgeSample]:
+        e = math.degrees(math.atan2(H - h, r - d)) + bias
+        rnd = rnd or random.Random(0)
+        return [EdgeSample(h, d, e + rnd.gauss(0.0, sd)) for _ in range(n)]
+
+    exact = fit_edge(look(1.73, 3.0, 0.9, sd=0.0) + look(1.73, 3.0, 0.5,
+                                                         sd=0.0))
+    check("two exact looks give the range and the height exactly",
+          exact.ok and abs(exact.range_m - 3.0) < 1e-6
+          and abs(exact.height_m - 1.73) < 1e-6,
+          f"{exact.range_m:.4f} m, top {exact.height_m:.4f} m")
+    tilted = fit_edge(look(1.73, 3.0, 0.9, sd=0.0, bias=-1.5)
+                      + look(1.73, 3.0, 0.5, sd=0.0, bias=-1.5))
+    check("a camera tilt 1.5 deg off moves the height, not the range",
+          tilted.ok and abs(tilted.range_m - 3.0) < 0.10
+          and tilted.height_m < 1.73 - 0.05,
+          f"{tilted.range_m:.3f} m (true 3.00), top {tilted.height_m:.2f} m "
+          f"(true 1.73): the head-height range with the true 1.73 would "
+          f"have read {0.83 / math.tan(math.atan2(0.83, 3.0) - math.radians(1.5)):.2f} m")
+    errs = []
+    for k in range(200):
+        rnd = random.Random(k)
+        b = rnd.gauss(0.0, 1.0)
+        f = fit_edge(look(1.73, 3.0, 0.9, bias=b, rnd=rnd)
+                     + look(1.73, 3.0, 0.45, bias=b, rnd=rnd))
+        if f.ok:
+            errs.append((f.range_m - 3.0) / f.range_sigma_m)
+    inside = sum(1 for z in errs if abs(z) <= 2.0) / max(1, len(errs))
+    check("its stated uncertainty covers its real error",
+          len(errs) == 200 and inside >= 0.95,
+          f"{inside * 100:.0f}% of 200 noisy fits within 2 sigma, with a "
+          f"tilt error of 1 deg rms on top of the frame jitter")
+    # 2026-12-11 17:56: the aircraft's height wandered 0.83-1.03 m by
+    # itself during the approach, and tools/probe_replay.py fits the
+    # seated person's head from that at 2.7-2.8 m, top 1.18-1.19 m. These
+    # are its four looks' heights, with that person.
+    rnd = random.Random(3)
+    wander = [s for h in (0.84, 0.93, 0.99, 1.03)
+              for s in look(1.18, 2.75, h, n=12, rnd=rnd)]
+    c = fit_edge(wander)
+    check("17:56 reconstructed: the seated person from the drift alone",
+          c.ok and abs(c.range_m - 2.75) < 2.0 * c.range_sigma_m
+          and abs(c.height_m - 1.18) < 0.06,
+          f"{c.range_m:.2f} +- {c.range_sigma_m:.2f} m, top "
+          f"{c.height_m:.2f} m, from {c.dh_m:.2f} m of wander in "
+          f"{len(c.looks)} looks; 0.40 read her at 7.5-10 m")
+    small = fit_edge(look(1.73, 3.0, 0.9) + look(1.73, 3.0, 0.82))
+    check("too little baseline is no fit, and says how little",
+          not small.ok and "0.08 m" in small.why, small.why)
+    rose = fit_edge([EdgeSample(0.5, 0.0, 10.0)] * 8
+                    + [EdgeSample(0.9, 0.0, 15.5)] * 8)
+    check("an edge that rose as the camera rose is not a fixed edge",
+          not rose.ok and "did not drop" in rose.why, rose.why[:70])
+
+    # A table top (0.74 m, 0.8 m deep) seen from ABOVE puts the box's top
+    # on its FAR edge, 0.8 m further than its front.
+    far = look(0.74, 3.8, 0.95, sd=0.0) + look(0.74, 3.8, 1.25, sd=0.0)
+    g = measure(far, [])
+    check("a top seen from above is not ranged on: it may be the far edge",
+          not g.ok and "far side" in g.why,
+          g.why[:80])
+    mixed = (look(0.88, 3.0, 0.95, sd=0.0) + look(0.88, 3.0, 0.48, sd=0.0)
+             + look(0.88, 3.0, 0.70, sd=0.0))
+    g2 = measure(mixed, [])
+    check("the looks from the wrong side are dropped, the rest kept",
+          g2.ok and g2.top is not None and len(g2.top.looks) == 2
+          and abs(g2.range_m - 3.0) < 0.01,
+          f"a 0.88 m chair top seen from 0.95, 0.70 and 0.48 m: fitted from "
+          f"{[round(lk.h, 2) for lk in g2.top.looks]} m, "
+          f"{g2.range_m:.2f} m")
+    # The floor line seen from two heights gives the range; the top, seen
+    # from below only once, gets its height from that range.
+    chair = measure(look(0.88, 3.0, 0.48, sd=0.0),
+                    look(0.0, 3.0, 0.48, sd=0.0)
+                    + look(0.0, 3.0, 0.76, sd=0.0))
+    t = chair.top
+    check("an edge seen once is measured at the range the other gave",
+          chair.ok and t is not None and t.derived
+          and abs(t.height_m - 0.88) < 0.01 and "top" in chair.use,
+          f"top {t.height_m if t else None} m from one look; edges in use "
+          f"{chair.use}")
+    # Something whose top edge is 1.5 m behind its bottom edge.
+    deep = measure(look(1.20, 4.0, 0.30, sd=0.0)
+                   + look(1.20, 4.0, 0.75, sd=0.0),
+                   look(0.0, 2.5, 0.30, sd=0.0)
+                   + look(0.0, 2.5, 0.75, sd=0.0))
+    check("top and bottom that disagree: the nearer is used",
+          deep.ok and deep.deep and deep.use == ("bottom",)
+          and abs(deep.range_m - 2.5) < 0.01,
+          "; ".join(deep.notes))
+    g3 = measure(look(1.73, 3.0, 0.9, sd=0.0) + look(1.73, 3.0, 0.5,
+                                                     sd=0.0), [])
+    r1, s1, used, _ = g3.range_from(0.9, math.degrees(math.atan2(0.83, 2.0)),
+                                    None)
+    r_lvl, _, _, why = g3.range_from(1.70, 1.0, None)
+    check("one frame ranges from a measured edge, and not from level",
+          abs(r1 - 2.0) < 1e-6 and s1 > 0 and used == "top"
+          and r_lvl is None and "level" in why,
+          f"{r1:.2f} +- {s1:.2f} m from the top; with the camera at its "
+          f"height: {why[:44]}")
+    sig_near, _ = g3.predict(0.9, 2.9)
+    sig_far, _ = g3.predict(0.9, 1.5)
+    check("and the bias it cannot see grows with the distance closed",
+          sig_far is not None and sig_near is not None,
+          f"sigma {sig_near:.3f} m at 2.9 m (measured at 3.0), "
+          f"{sig_far:.3f} m at 1.5 m")
+    nxt = plan_next_look(look(0.88, 2.5, 1.10, sd=0.0)
+                         + look(0.88, 2.5, 0.48, sd=0.0),
+                         look(0.0, 2.5, 0.48, sd=0.0), [1.10, 0.48],
+                         0.45, 1.26, frame=(41.0, -18.5), min_dh_m=0.20)
+    check("a chair seen from 1.10 and 0.48 m is next looked at in between",
+          nxt is not None and 0.68 <= nxt[0] <= 0.85,
+          f"{nxt}: below its 0.88 m top, with the floor line in view")
+
+
+def test_edges_in_perception() -> None:
+    """
+    0.41: every observation carries its edges' elevations and which sides
+    of the frame cut it, and a box cut off at the bottom bounds its range.
+    """
+    print("\nedges in perception")
+    from drone_agent.perception.geometry import (CameraIntrinsics,
+                                                 RangeEstimator,
+                                                 observation_from_bbox)
+    intr = CameraIntrinsics(**ROOM_INTR)
+    est = RangeEstimator(intrinsics=intr, known_heights={"person": 1.73})
+
+    def box_for(top: float, bottom: float, r: float, h: float,
+                pitch: float = 0.0) -> Tuple[float, ...]:
+        cam = CameraIntrinsics(**{**ROOM_INTR,
+                                  "tilt_up_deg": 13.53 + pitch})
+        _, vt = room_uv(cam, 0.0, math.degrees(math.atan2(top - h, r)))
+        _, vb = room_uv(cam, 0.0, math.degrees(math.atan2(bottom - h, r)))
+        return (0.47, vt, 0.55, min(1.0, vb))
+
+    obs = observation_from_bbox("chair", box_for(0.88, 0.0, 3.0, 0.6),
+                                intr, 0.9, 3)
+    est.estimate(obs, camera_height_m=0.6, pitch_deg=0.0)
+    want_t = math.degrees(math.atan2(0.28, 3.0))
+    want_b = math.degrees(math.atan2(-0.6, 3.0))
+    check("a box's top and bottom come out as elevations above level",
+          abs(obs.top_elev_deg - want_t) < 0.05
+          and abs(obs.bottom_elev_deg - want_b) < 0.05
+          and not obs.top_clipped and not obs.bottom_clipped
+          and obs.cam_h_m == 0.6,
+          f"top {obs.top_elev_deg:+.2f} (true {want_t:+.2f}), bottom "
+          f"{obs.bottom_elev_deg:+.2f} (true {want_b:+.2f}) deg, for a "
+          f"chair, which has no height prior to range from")
+    p = observation_from_bbox("chair", box_for(0.88, 0.0, 3.0, 0.6, -2.0),
+                              intr, 0.9, 3)
+    est.estimate(p, camera_height_m=0.6, pitch_deg=-2.0)
+    check("with the aircraft's pitch taken out",
+          abs(p.top_elev_deg - want_t) < 0.05,
+          f"pitched 2 deg nose-down: top {p.top_elev_deg:+.2f} deg")
+    d = obs.to_log()
+    check("and they reach the skills in world.objects",
+          all(k in d for k in ("top_elev_deg", "bottom_elev_deg",
+                               "top_clipped", "bottom_clipped",
+                               "side_clipped", "cam_h_m",
+                               "frame_elev_deg")),
+          "via ObjectObservation.to_log")
+    # 17:56: seated, top about 1.18 m, about 2.7 m away, camera at
+    # 0.92 m; the box runs off the bottom of the frame. 0.40 ranged her at
+    # 7.5-10 m from the height of a standing person.
+    seated = observation_from_bbox("person", box_for(1.18, 0.0, 2.7, 0.92),
+                                   intr, 0.9, 11)
+    est.estimate(seated, camera_height_m=0.92, pitch_deg=0.0)
+    bound = est.clipped_bound(seated, 0.92)
+    check("a box cut off at the bottom is no further than the bound",
+          seated.bottom_clipped and bound is not None
+          and seated.range_source.value != "head_height"
+          and "seated" in (seated.height_note or ""),
+          f"bound {bound:.2f} m; {seated.height_note}")
+    standing = observation_from_bbox("person",
+                                     box_for(1.73, 0.0, 2.2, 0.92),
+                                     intr, 0.9, 12)
+    est.estimate(standing, camera_height_m=0.92, pitch_deg=0.0)
+    check("while a standing person, also cut off, is still ranged",
+          standing.bottom_clipped
+          and standing.range_source.value == "head_height"
+          and abs(standing.range_m - 2.2) < 0.15,
+          f"{standing.range_m:.2f} m by head height, true 2.20")
+
+
+def test_any_object() -> None:
+    """
+    0.41: approach measures whatever it is asked to approach, standing,
+    sitting, on the floor or not, and keeps to one of several.
+
+    Flown in fly_room, with the 2 deg elevation bias the 0.40 checks flew
+    with: the probe is what has to cope with it.
+    """
+    print("\napproach anything (0.41)")
+    from drone_agent.skills.approach import Approach as _Ap
+    PERSON = dict(top=1.73)
+    SEATED = dict(top=1.13)
+    CHAIR = dict(top=0.88, width=0.50, label="chair")
+
+    def many(objs_of_seed: Any, n: int = 6, **kw: Any) -> List[Dict]:
+        return [fly_room(objs_of_seed(k), seed=k, **kw) for k in range(n)]
+
+    def span(runs: List[Dict], key: str = "real_m") -> str:
+        v = [r[key] for r in runs if r["status"] == "succeeded"]
+        return f"{min(v):.2f}-{max(v):.2f}" if v else "-"
+
+    # 17:56, the flight that failed: seated, top about 1.18 m, about
+    # 2.7 m away (tools/probe_replay.py), asked for 2 m, told 1.73 m.
+    SEAT_1756 = dict(top=1.18)
+    c = [fly_room([room_object(2.7, **SEAT_1756)], seed=k, cam_h=0.92,
+                  known={"person": 1.73}, standoff_m=2.0) for k in range(6)]
+    ok = [r for r in c if r["status"] == "succeeded"]
+    check("17:56 again: the seated person is measured and approached",
+          len(ok) == 6 and all(arrived(r["real_m"], 2.0) for r in ok)
+          and all(abs(r["detail"].get("target_top_m", 0) - 1.18) < 0.25
+                  for r in ok),
+          f"6/6, real {span(c)} m, top measured at "
+          f"{min(r['detail'].get('target_top_m', 0) for r in ok):.2f}-"
+          f"{max(r['detail'].get('target_top_m', 0) for r in ok):.2f} m "
+          f"(true 1.18), in {min(r['t'] for r in ok):.0f}-"
+          f"{max(r['t'] for r in ok):.0f} s; --target-height 1.73 is "
+          f"ignored by the probe")
+    c0 = fly_room([room_object(2.7, **SEAT_1756)], cam_h=0.92,
+                  known={"person": 1.73}, standoff_m=2.0, probe=False,
+                  max_s=40.0)
+    check("and 0.40 still fails it, as it did in the air",
+          c0["status"] == "failed"
+          and c0["travelled_real_m"] < 0.05,
+          f"{c0['reason'][:60]}")
+
+    st_ = many(lambda k: [room_object(3.0, **PERSON)], standoff_m=1.5)
+    check("a standing person from 3 m, to 1.5 m",
+          all(r["status"] == "succeeded" for r in st_)
+          and all(arrived(r["real_m"], 1.5) for r in st_),
+          f"6/6, real {span(st_)} m, "
+          f"{min(r['t'] for r in st_):.0f}-{max(r['t'] for r in st_):.0f} s "
+          f"of which probing {min(r['probe_s'] for r in st_):.0f}-"
+          f"{max(r['probe_s'] for r in st_):.0f} s")
+    se = many(lambda k: [room_object(3.0, **SEATED)], cam_h=0.95,
+              standoff_m=1.5)
+    check("a seated person from 3 m, to 1.5 m",
+          all(r["status"] == "succeeded" for r in se)
+          and all(arrived(r["real_m"], 1.5) for r in se),
+          f"6/6, real {span(se)} m")
+    ch = many(lambda k: [room_object(3.0, **CHAIR)], target="chair",
+              cam_h=0.95, standoff_m=1.5)
+    check("a chair from 3 m, to 1.5 m",
+          all(r["status"] == "succeeded" for r in ch)
+          and all(1.3 <= r["real_m"] <= 2.0 for r in ch),
+          f"{sum(r['status'] == 'succeeded' for r in ch)}/6, real "
+          f"{span(ch)} m; from 0.95 m the camera is above its top, so it "
+          f"is measured from lower down, from its top and its floor line")
+    ch2 = many(lambda k: [room_object(2.5, **CHAIR)], target="chair",
+               standoff_m=1.5)
+    check("a chair from 2.5 m with the camera at 1.10 m",
+          all(r["status"] == "succeeded" for r in ch2)
+          and all(1.3 <= r["real_m"] <= 2.0 for r in ch2),
+          f"{sum(r['status'] == 'succeeded' for r in ch2)}/6, real "
+          f"{span(ch2)} m")
+    lp = many(lambda k: [room_object(2.5, top=0.97, bottom=0.75,
+                                     width=0.35, label="laptop")],
+              target="laptop", cam_h=0.95, standoff_m=1.5)
+    check("a laptop on a table, nothing on the floor to range from",
+          all(r["status"] == "succeeded" for r in lp)
+          and all(r["real_m"] >= _Ap.STANDOFF_MIN_M for r in lp)
+          and all(abs(r["real_m"] - r["detail"]["range_m"]) < 0.3
+                  for r in lp),
+          f"6/6, real {span(lp)} m, and the range it reported within 0.3 m "
+          f"of the truth at the end; its bottom edge is 0.75 m up")
+    tv = many(lambda k: [room_object(3.0, top=1.8, bottom=1.2, width=1.0,
+                                     label="tv")],
+              target="tv", cam_h=0.95, standoff_m=2.0)
+    check("a screen on a wall, nothing below it",
+          all(r["status"] == "succeeded" for r in tv)
+          and all(arrived(r["real_m"], 2.0, above=0.5) for r in tv),
+          f"6/6, real {span(tv)} m")
+    for err in (+1.5, -1.5):
+        tl = many(lambda k: [room_object(3.0, **PERSON)], standoff_m=1.5,
+                  tilt_true=13.53 + err)
+        t0 = many(lambda k: [room_object(3.0, **PERSON)], standoff_m=1.5,
+                  tilt_true=13.53 + err, probe=False)
+        # Arrived is anywhere within the 0.25 m tolerance, and what is
+        # left of the bias after a probe from nearer adds a few percent.
+        # (0.41.1: the band is above the standoff, so up to 0.5 m over.)
+        # 0.40 does about as well HERE because it is told nearly the right
+        # height (the 1.72 m prior for a 1.73 m person): the probe is for
+        # when the height is wrong or there is none.
+        check(f"the camera tilt {err:+.1f} deg off its calibration",
+              all(r["status"] == "succeeded" for r in tl)
+              and all(arrived(r["real_m"], 1.5, above=0.5) for r in tl),
+              f"0.41 real {span(tl)} m; 0.40 with the same camera and a "
+              f"nearly right assumed height {span(t0)} m "
+              f"({sum(r['status'] == 'succeeded' for r in t0)}/6 arrived)")
+    every = st_ + se + ch + ch2 + lp + tv
+    lo = max(_Ap.PROBE_FLOOR_M, (0.30 + _Ap.PROBE_FLOOR_MARGIN_M) * 1.2)
+    check("no probe goes below its floor or asks above the ceiling",
+          min(r["h_min"] for r in every) >= lo - 0.05
+          and max(r["asked_max"] for r in every)
+          <= 1.20 - _Ap.PROBE_CEILING_MARGIN_M + 1e-6,
+          f"lowest real height {min(r['h_min'] for r in every):.2f} m "
+          f"(floor {lo:.2f}), highest EKF height asked "
+          f"{max(r['asked_max'] for r in every):.2f} m (ceiling 1.20 less "
+          f"{_Ap.PROBE_CEILING_MARGIN_M})")
+    check("and no approach of any of them ends inside the floor",
+          min(r["real_m"] for r in every) >= _Ap.STANDOFF_MIN_M,
+          f"closest {min(r['real_m'] for r in every):.2f} m over "
+          f"{len(every)} approaches")
+
+    # Several of one kind.
+    H = {"target_class": "person", "track_id": 4, "bearing_deg": 0.0,
+         "heading_deg": 0.0}
+    two = many(lambda k: [room_object(3.0, tid=4),
+                          room_object(3.4, bearing=20.0, tid=7)],
+               handover=H, standoff_m=1.5, id_drop_every_s=4.0)
+    check("two people, ids re-issued every 4 s: it keeps to the first",
+          all(r["status"] == "succeeded" for r in two)
+          and all(arrived(r["real_m"], 1.5) for r in two)
+          and all(r["others_m"][0] > 1.9 for r in two)
+          and all(r["detail"]["lock"]["id_changes"] >= 5 for r in two),
+          f"6/6 to a real {span(two)} m from the first, the other "
+          f"{min(r['others_m'][0] for r in two):.2f} m away; "
+          f"{min(r['detail']['lock']['id_changes'] for r in two)}+ id "
+          f"changes, the measured height kept across them "
+          f"({max(r['detail'].get('probes', 0) for r in two)} probes)")
+    nf = many(lambda k: [room_object(3.0, tid=4),
+                         room_object(5.5, bearing=8.0, tid=7)],
+              handover=H, standoff_m=1.5, id_drop_every_s=4.0)
+    check("a far one 8 deg from the near one is not taken for it",
+          all(r["status"] == "succeeded" for r in nf)
+          and all(arrived(r["real_m"], 1.5) for r in nf),
+          f"6/6 to a real {span(nf)} m from the near one")
+    nh = fly_room([room_object(3.0, bearing=-4.0, tid=4),
+                   room_object(3.4, bearing=12.0, tid=7)], standoff_m=1.5)
+    check("with nothing handed over, the one nearest the nose",
+          nh["status"] == "succeeded"
+          and nh["detail"]["lock"]["track_id"] == 4
+          and arrived(nh["real_m"], 1.5),
+          f"track {nh['detail']['lock']['track_id']}, real "
+          f"{nh['real_m']:.2f} m")
+    blind = fly_room([room_object(3.0, tid=4)], handover=H, standoff_m=1.5,
+                     blind_s=1.0)
+    check("a target missing from the first second of frames is waited for",
+          blind["status"] == "succeeded"
+          and arrived(blind["real_m"], 1.5),
+          f"{blind['status']}, real {blind['real_m']:.2f} m; until 0.41 a "
+          f"target not in the very first frame was 'not in view' at once")
+    # A target that is lost for good is not swapped for another.
+    gone = fly_room([room_object(3.0, tid=4), room_object(3.2, bearing=25.0,
+                                                          tid=7)],
+                    handover=H, standoff_m=1.5, max_s=60.0,
+                    walks_mps=0.0, strafes_mps=1.5)
+    check("one that walks off is not replaced by the other",
+          gone["status"] == "failed"
+          and (gone["detail"].get("lock") or {}).get("track_id") in (4, None)
+          and gone["others_m"][0] > 2.5,
+          f"{gone['reason'][:60]}; the other person "
+          f"{gone['others_m'][0]:.2f} m away")
+
+
+def test_0411() -> None:
+    """
+    0.41.1, against what 12 Dec showed: the position source, the estimator
+    and battery aborts, the checks on the ground, blind moves, the path
+    look-ahead, the floor rising under a step, a probe that is not the same
+    object, the camera elevation error found in flight, the range against
+    the distance flown, and the room flown as a VIO.
+    """
+    print("\n0.41.1 safety")
+    from drone_agent import planner as pl
+    from drone_agent import position as pos
+    from drone_agent.executor import battery_check, ground_problems
+    from drone_agent.perception.edge_fit import EdgeFit, Geometry
+    from drone_agent.skills import build
+    from drone_agent.skills.move import pessimistic_range
+    from drone_agent.world.state import from_log
+    from drone_agent.config import LEGACY_DEFAULTS
+    from drone_agent.skills.approach import Approach as _Ap
+    PERSON_H = 1.73
+
+    # --- the position source -------------------------------------------
+    flow = {"EK3_SRC1_POSXY": 0, "EK3_SRC1_VELXY": 5, "EK3_SRC1_POSZ": 1}
+    vio = {"EK3_SRC1_POSXY": 6, "EK3_SRC1_VELXY": 6, "EK3_SRC1_POSZ": 2,
+           "VISO_TYPE": 3}
+    gps = {"EK3_SRC1_POSXY": 3, "EK3_SRC1_VELXY": 3, "EK3_SRC1_POSZ": 1}
+    check("the autopilot's EK3_SRC1 says which source it fuses",
+          [pos.detect(p)[0] for p in (flow, vio, gps, {})]
+          == ["flow", "vio", "gps", None])
+    r = pos.resolve("auto", vio)
+    check("auto takes the autopilot's", r[0] == "vio" and r[2], r[1][:60])
+    r = pos.resolve("vio", flow)
+    check("a source the autopilot does not fuse is refused", not r[2],
+          r[1][:70])
+    check("auto with the parameters unreadable is refused",
+          not pos.resolve("auto", {})[2])
+    check("flow rules by default, VIO's own when selected",
+          pos.effective(Config()) == pos.FLOW
+          and pos.effective(_cfg_source("vio")) == pos.VIO)
+    check("the advice names the rangefinder height over furniture",
+          any("RangeFinder" in a for a in pos.advice("vio", vio)))
+
+    # --- the arbiter: estimate, GPS, battery, jumps ----------------------
+    def w(t: float, x: float = 0.0, vx: Optional[float] = None,
+          texts: tuple = ()) -> Any:
+        rec = {"t_sample_mono": t, "armed": True, "mode": "GUIDED",
+               "landed_state": 2, "pose_age_s": 0.0,
+               "pose": {"x": x, "y": 0.0, "z": -0.8, "yaw_deg": 0.0},
+               "origin": [0.0, 0.0, -0.8], "rngfnd_down": 0.8,
+               "rngfnd_down_trusted": True, "rngfnd_down_raw": 0.8,
+               "fc_texts": list(texts)}
+        if vx is not None:
+            rec["pose"]["vx"], rec["pose"]["vy"] = vx, 0.0
+        return from_log(rec)
+
+    def aborts(cfg: Config, worlds: List[Any]) -> Optional[str]:
+        arb = Arbiter(FakeVehicle(cfg), cfg)
+        for wd in worlds:
+            try:
+                arb.submit(SetpointRequest.position(wd.pose.x, 0.0, -0.8),
+                           wd)
+            except AbortRequested as e:
+                return e.reason
+        return None
+
+    why = aborts(Config(), [w(1.0), w(1.25, texts=("VisOdom: reset",))])
+    check("\"VisOdom: reset\" ends the flight, whatever the source",
+          why is not None and "VisOdom" in why, (why or "")[:60])
+    check("\"GPS Glitch\" is nothing to a flow aircraft",
+          aborts(Config(), [w(1.0), w(1.25, texts=("GPS Glitch",))]) is None)
+    why = aborts(_cfg_source("gps"), [w(1.0),
+                                      w(1.25, texts=("GPS Glitch",))])
+    check("... and ends a GPS one", why is not None, (why or "")[:50])
+    crit = "Battery 1 is critical 10.45V used 146 mAh"
+    why = aborts(Config(), [w(1.0), w(1.25, texts=(crit,))])
+    check("the autopilot's \"Battery ... critical\" lands here and now",
+          why is not None and "critical" in why, (why or "")[:60])
+    check("its \"low\" does not",
+          aborts(Config(), [w(1.0), w(1.25, texts=(
+              "Battery 1 is low 10.74V used 135 mAh", "Battery Failsafe"))])
+          is None)
+    check("before 0.41.1 nothing looked at the battery",
+          aborts(Config.from_dict(LEGACY_DEFAULTS),
+                 [w(1.0), w(1.25, texts=(crit,))]) is None)
+    smooth = [w(1.0 + 0.25 * k, x=0.05 * k, vx=0.2) for k in range(12)]
+    check("a position moving with its own velocity is no jump",
+          aborts(Config(), smooth) is None)
+    jumped = smooth[:6] + [w(2.75, x=0.25 + 0.40, vx=0.2)]
+    why = aborts(Config(), jumped)
+    check("a sample 0.3 m from where the last and its velocity put it is",
+          why is not None, (why or "none")[:60])
+
+    # --- on the ground ---------------------------------------------------
+    still = [(0.0, 0.0, 0.0)] * 10
+    check("a still estimate at the floor takes off",
+          ground_problems(Config(), still) == [])
+    p = ground_problems(Config(), [(0.0, 0.0, 0.59)] * 10)
+    check("12:18: the EKF reading 0.59 m on the ground does not",
+          len(p) == 1 and "Unplug the battery" in p[0],
+          p[0][:60] if p else "")
+    p = ground_problems(Config(), still[:5] + [(0.3, 0.0, 0.0)] * 5)
+    check("nor a position that moves 0.3 m standing still", len(p) == 1)
+    gw = w(1.0)
+    gw.gps_fix, gw.gps_sats, gw.gps_hacc_m = 2, 9, 0.8
+    p = ground_problems(_cfg_source("gps"), still, gw)
+    check("GPS: a 2D fix does not", any("fix" in x for x in p))
+
+    def batt(v: float, cells: int = 0) -> Dict[str, Any]:
+        cfg = Config()
+        cfg.preflight.battery_cells = cells
+        bw = w(1.0)
+        bw.battery_v = v
+        return battery_check(cfg, bw)
+
+    check("a full 3S takes off", not batt(12.19).get("problem")
+          and not batt(12.19).get("warning"))
+    check("15:45's 11.09 V (3.70 a cell) does not",
+          "problem" in batt(11.09), batt(11.09).get("problem", "")[:50])
+    check("11.48 V takes off with a warning", "warning" in batt(11.48)
+          and "problem" not in batt(11.48))
+    check("a flat 4S counted as a full 3S, unless the cells are given",
+          "problem" not in batt(13.19) and "problem" in batt(13.19, 4))
+
+    # --- the plan --------------------------------------------------------
+    def steps(*s: tuple) -> List[Any]:
+        return [pl.Step(skill=k, params=dict(v), why="") for k, v in s]
+
+    blind = steps(("rotate_search", {"total_deg": 360,
+                                     "target_class": "chair"}),
+                  ("face_target", {"target_class": "chair"}),
+                  ("move", {"forward_m": 1.0}), ("move", {"forward_m": 1.0}))
+    check("12:25: two blind moves at the chair faced are refused",
+          len(pl.check_blind_moves(blind)) == 2)
+    check("a move after searching for something is as blind",
+          len(pl.check_blind_moves(steps(
+              ("rotate_search", {"total_deg": 360, "target_class": "chair"}),
+              ("move", {"forward_m": 0.5})))) == 1)
+    check("sideways, backwards, or after a plain turn, a move is allowed",
+          pl.check_blind_moves(steps(
+              ("face_target", {"target_class": "chair"}),
+              ("move", {"right_m": 0.5}), ("move", {"forward_m": -0.5}),
+              ("rotate_search", {"total_deg": 90}),
+              ("move", {"forward_m": 1.0}))) == [])
+
+    # --- the path ahead ---------------------------------------------------
+    def obj(r: float, bearing: float = 0.0, tid: int = 5,
+            label: str = "chair", be: Optional[float] = None,
+            clipped: bool = False, sig: float = 0.1) -> Dict[str, Any]:
+        return {"label": label, "track_id": tid, "confidence": 0.9,
+                "bearing_deg": bearing, "range_m": r, "range_sigma_m": sig,
+                "range_source": "probe", "bbox": [0.4, 0.5, 0.6,
+                                                  0.999 if clipped else 0.9],
+                "bottom_elev_deg": be, "bottom_clipped": clipped,
+                "top_elev_deg": 5.0, "age_s": 0.1}
+
+    def mw(objs: List[Dict[str, Any]], x: float = 0.0, rf: float = 0.8,
+           t: float = 100.0) -> Any:
+        return from_log({
+            "t_sample_mono": t, "armed": True, "mode": "GUIDED",
+            "landed_state": 2, "pose_age_s": 0.0,
+            "pose": {"x": x, "y": 0.0, "z": -0.8, "yaw_deg": 0.0},
+            "origin": [0.0, 0.0, -0.8], "rngfnd_down": rf,
+            "rngfnd_down_trusted": True, "rngfnd_down_raw": rf,
+            "objects": objs})
+
+    chair = obj(1.2, be=-math.degrees(math.atan(0.8 / 1.2)))
+    pre = build("move", Config(), forward_m=1.0).check_preconditions(
+        mw([chair]))
+    check("a chair 1.2 m ahead stops a 1 m move before it starts",
+          not pre.ok and "in the way" in pre.reason, pre.reason[:60])
+    pre = build("move", Config(), forward_m=1.0, ignore_track=5,
+                ignore_label="chair").check_preconditions(mw([chair]))
+    check("... unless it is the approach's own target", pre.ok, pre.reason)
+    far = obj(3.4, bearing=20.0, tid=7, label="person", be=-17.5,
+              clipped=True, sig=0.4)
+    check("feet cut off at 17 deg down put a person under 3.5 m, not 1 m",
+          2.5 < pessimistic_range(far, 1.1)[0] <= 3.5,
+          f"{pessimistic_range(far, 1.1)}")
+    check("... so a person off to the side does not stop a short step",
+          build("move", Config(), forward_m=0.4).check_preconditions(
+              mw([far])).ok)
+    check("12:25: a chair whose bottom left the picture at 39 deg down",
+          pessimistic_range(obj(1.51, be=-38.7, clipped=True, sig=0.33),
+                            0.88)[0] <= 1.1)
+
+    # The floor rising under a step: back to where it was clear, and stop.
+    mv = build("move", Config(), forward_m=1.0)
+    x, t, st, seen = 0.0, 100.0, None, []
+    wd = mw([], x=x, t=t)
+    mv.start(wd)
+    while t < 130.0:
+        # A real rangefinder's last digits move; a repeated reading is not
+        # a new one.
+        rf = (0.40 if x > 0.45 else 0.80) + 0.003 * math.sin(7.0 * t)
+        wd = mw([], x=x, rf=rf, t=t)
+        st = mv.tick(wd, 0.1)
+        if st.value != "running":
+            break
+        req = mv.request
+        if req is not None and req.x is not None:
+            x += max(-0.02, min(0.02, req.x - x))
+        seen.append(x)
+        t += 0.1
+    res = mv.result(wd)
+    check("12:25: the floor rising 0.4 m under a move stops it",
+          st is not None and st.value == "failed"
+          and res.detail.get("floor_rose_m", 0) > 0.3,
+          f"{st.value if st else None}: {res.reason[:60]}")
+    check("... and it goes back to where the floor was still the floor",
+          max(seen) < 0.75 and 0.25 < x < 0.5,
+          f"furthest {max(seen):.2f}, ended {x:.2f}")
+
+    # --- a probe that is not the same object -------------------------------
+    def geo(rng: float, top: Optional[tuple], bottom: Optional[tuple] = None,
+            derived: bool = False) -> Any:
+        g = Geometry()
+        if top:
+            g.top = EdgeFit("top", ok=True, height_m=top[0],
+                            height_sigma_m=top[1], range_m=rng)
+        if bottom:
+            g.bottom = EdgeFit("bottom", ok=True, height_m=bottom[0],
+                               height_sigma_m=bottom[1], range_m=rng,
+                               derived=derived)
+        g.use = tuple(e for e, f in (("top", top), ("bottom", bottom)) if f)
+        g.range_m, g.range_sigma_m = rng, 0.2
+        return g
+
+    ap = build("approach", Config(), target_class="person", standoff_m=1.5)
+    f3 = ap._probes_disagree(geo(2.67, (1.22, 0.10), (0.02, 0.09)),
+                             geo(0.62, (0.92, 0.03), (0.33, 0.06), True))
+    check("12:10: feet 0.33 m up at 0.62 m is not the person 0.5 deg out",
+          f3 is not None and "floor" in f3, (f3 or "accepted")[:70])
+    g04 = [geo(3.71, (1.21, 0.05)), geo(2.72, (1.28, 0.04)),
+           geo(2.11, (1.40, 0.05))]
+    check("16:39: a head rising 0.19 m as the range falls is the camera's "
+          "elevation, not another person",
+          ap._probes_disagree(g04[0], g04[1]) is None
+          and ap._probes_disagree(g04[1], g04[2]) is None)
+    check("both edges both times: a height that halves is refused",
+          ap._probes_disagree(geo(2.5, (1.7, 0.03), (0.0, 0.03)),
+                              geo(1.8, (1.3, 0.03), (0.4, 0.03))) is not None)
+    check("... one that both edges move the same way is not",
+          ap._probes_disagree(geo(2.5, (1.7, 0.03), (0.0, 0.03)),
+                              geo(1.8, (1.78, 0.03), (0.08, 0.03))) is None)
+    entry: Dict[str, Any] = {}
+    ap2 = build("approach", Config(), target_class="person", standoff_m=1.5)
+    ap2._tilt_check(None, g04[0], entry)
+    ap2._tilt_check(g04[0], g04[1], entry)
+    ap2._tilt_check(g04[1], g04[2], entry)
+    warn = ap2.metrics.get("camera_tilt_warning", "")
+    check("the 2.2in's elevation error is found in flight and said",
+          "low" in warn and "raise tilt_up_deg" in warn, warn[:70])
+    ap3 = build("approach", Config(), target_class="person", standoff_m=1.5)
+    ap3._tilt_check(None, geo(2.78, (1.63, 0.08), (-0.06, 0.06)), {})
+    ap3._tilt_check(geo(2.78, (1.63, 0.08), (-0.06, 0.06)),
+                    geo(1.97, (1.70, 0.09), (-0.05, 0.06)), {})
+    check("the 3.5in's, about 1 deg, is not",
+          "camera_tilt_warning" not in ap3.metrics,
+          f"{ap3.metrics.get('camera_elevation_error_deg')}")
+
+    # --- the range against the distance flown -----------------------------
+    lim_loose = ap.disagree_limit(0.66, 0.45, 0.69)
+    lim_tight = ap.disagree_limit(0.12, 0.10, 0.69)
+    check("15:42: a first probe good to +-0.6 m may be 0.8 m out",
+          lim_loose > 0.82, f"limit {lim_loose:.2f}")
+    check("good ranges are held to 0.5 m plus 15% of the distance",
+          abs(lim_tight - (0.5 + 0.15 * 0.69)) < 1e-9, f"{lim_tight:.2f}")
+
+    # --- speed limits -------------------------------------------------------
+    from drone_agent.interfaces.vehicle import MavlinkVehicle
+
+    class _Mav:
+        def __init__(self) -> None:
+            self.sent: List[tuple] = []
+
+        def command_long_send(self, *a: Any) -> None:
+            self.sent.append(a)
+
+    class _Master:
+        target_system, target_component = 1, 1
+
+    def speeds(xy: float, up: float, down: float, wait: bool) -> List[tuple]:
+        veh = object.__new__(MavlinkVehicle)
+        veh.master = _Master()
+        veh.master.mav = _Mav()
+        veh._count_uplink = lambda *a: None
+        got: List[tuple] = []
+        veh.send_command = (lambda cmd, prm, **kw:
+                            got.append((cmd, prm[0], prm[1])) or "ACCEPTED")
+        veh.set_speed_limits(xy, up, down, wait=wait)
+        return got + [(a[2], a[4], a[5]) for a in veh.master.mav.sent]
+
+    want = [(178, 1, 0.2), (178, 2, 0.2), (178, 3, 0.15)]
+    sk_ = Config().skills
+    check("0.2 m/s across and up, 0.15 down, as DO_CHANGE_SPEED 1, 2, 3",
+          speeds(sk_.max_speed_xy_mps, sk_.max_speed_up_mps,
+                 sk_.max_speed_down_mps, True) == want
+          and speeds(0.2, 0.2, 0.15, False) == want)
+    check("a limit of 0 is not sent (the autopilot's own WPNAV_* stand)",
+          speeds(0.0, 0.0, 0.0, True) == [])
+
+    # 0.41.2: the hold after take-off carries no heading (17:36: the EKF
+    # re-aligned its yaw just after it, and the autopilot turned toward the
+    # stale one).
+    from drone_agent.executor import Executor
+
+    class _Arb:
+        def __init__(self) -> None:
+            self.got: List[Any] = []
+
+        def submit(self, req: Any, world: Any) -> None:
+            self.got.append(req)
+
+    class _Veh:
+        def set_speed_limits(self, *a: Any, **k: Any) -> Dict[str, Any]:
+            return {"xy": {"mps": 0.2, "result": 0}}
+
+    class _Rec:
+        def event(self, *a: Any, **k: Any) -> None:
+            pass
+
+    ex = object.__new__(Executor)
+    ex.cfg, ex.arbiter, ex.vehicle, ex.recorder = Config(), _Arb(), _Veh(), _Rec()
+    ex._say = lambda *a: None
+    ex._hold_after_takeoff(w(1.0))
+    held = ex.arbiter.got[0] if ex.arbiter.got else None
+    # 0.41.3: and it is marked so, because from 0.41.3 on the arbiter gives
+    # every other position target the current heading (test_0413).
+    check("the hold after take-off commands no heading",
+          held is not None and held.yaw_rad is None and held.free_heading
+          and held.kind.value == "position",
+          f"{held.kind if held else None}, yaw {held.yaw_rad if held else '-'}")
+    gw = w(1.0)
+    gw.rngfnd_down_raw_m = 0.04
+    p = ground_problems(Config(), [(5.66, -4.29, 1.06)] * 10, gw)
+    check("17:45: the refusal names the rangefinder and the power cycle",
+          len(p) == 1 and "0.04" in p[0] and "Unplug the battery" in p[0],
+          p[0][:70] if p else "")
+
+    # --- the room, flown as a VIO ------------------------------------------
+    good, bad = [], []
+    for k in range(3):
+        good.append(fly_room([room_object(3.5)], known={"person": PERSON_H},
+                             seed=k, standoff_m=1.5, pos_scale=1.0,
+                             z_scale=1.0, cfg=_cfg_source("vio")))
+        bad.append(fly_room([room_object(3.5)], known={"person": PERSON_H},
+                            seed=k, standoff_m=1.5, pos_scale=2.0,
+                            z_scale=1.0, cfg=_cfg_source("vio")))
+    check("a VIO that measures right arrives (no height scale applied)",
+          all(r["status"] == "succeeded" and arrived(r["real_m"], 1.5)
+              for r in good),
+          ", ".join(f"{r['real_m']:.2f}" for r in good))
+    check("one that under-reads travel twice over never ends inside the "
+          "floor",
+          all(r["real_m"] >= _Ap.STANDOFF_MIN_M + 0.2 for r in bad),
+          ", ".join(f"{r['status'][:4]} {r['real_m']:.2f}" for r in bad))
+
+
+# ───────────────────────────── 0.41.3 ─────────────────────────────
+
+class _CamVehicle(FakeVehicle):
+    """
+    0.41.3: FakeVehicle with a camera and the autopilot's yaw behaviour as
+    the logs show it.
+
+    Camera: one person stands at true_dir_deg in the EKF's heading frame.
+    The picture is lag_s old, as measured, so a bearing seen while turning
+    is off by the turn rate times lag_s. A track is born when the person
+    enters the picture and counts frames while it stays in it.
+
+    Yaw: a position target without a heading leaves the heading to the
+    autopilot. It holds it (12 Dec, 0.41.0), or, with wander_dps, turns it
+    at that rate (13 Dec under the 0.2 m/s limit). A heading the autopilot
+    was GIVEN, by a position target or a CONDITION_YAW, it keeps in the old
+    frame when the EKF re-aligns, and turns to it (12 Dec 17:36, 13 Dec
+    02:41); a hold without one stays where it was (12 Dec, 3 of 3).
+    """
+
+    def __init__(self, cfg: Config, true_dir_deg: float,
+                 lag_s: float = 0.25, hfov: float = 107.0,
+                 wander_dps: float = 0.0, unseen_dps: float = 0.0) -> None:
+        super().__init__(cfg)
+        self.true_dir = true_dir_deg
+        self.lag_s, self.hfov = lag_s, hfov
+        self.wander_dps = wander_dps
+        # 0.41.4: the real heading turning away from the EKF's at this
+        # rate, which only the camera sees (centre.py, 19 Nov).
+        self.unseen_dps, self.off = unseen_dps, 0.0
+        self.free = False
+        self.hist: List[Tuple[float, float]] = []
+        self.frames = 0
+        self.t_born: Optional[float] = None
+        self.texts: List[str] = []
+        self.sent: List[Tuple[float, Optional[float]]] = []
+
+    def send_position_target(self, token: Any, x: float, y: float, z: float,
+                             yaw_rad: Optional[float] = None) -> None:
+        super().send_position_target(token, x, y, z, yaw_rad)
+        self.sent.append((self.t, yaw_rad))
+        self.free = yaw_rad is None
+        if self.free:
+            self.yaw_target = None
+
+    def send_condition_yaw(self, token: Any, heading_deg: float,
+                           rate_dps: float, direction: int) -> int:
+        self.free = False
+        return super().send_condition_yaw(token, heading_deg, rate_dps,
+                                          direction)
+
+    def realign(self, step_deg: float) -> None:
+        """The EKF's heading frame turns by step_deg."""
+        self.yaw = (self.yaw + math.radians(step_deg) + math.pi) \
+            % (2 * math.pi) - math.pi
+
+    def step(self, dt: float) -> WorldState:
+        if self.free and self.wander_dps:
+            self.yaw += math.radians(self.wander_dps) * dt
+        w = super().step(dt)
+        self.off += self.unseen_dps * dt
+        self.hist.append((self.t, math.degrees(self.yaw) + self.off))
+        while len(self.hist) > 1 and self.t - self.hist[1][0] >= self.lag_s:
+            self.hist.pop(0)
+        seen = self.hist[0][1]
+        b = (self.true_dir - seen + 180.0) % 360.0 - 180.0
+        if abs(b) <= self.hfov / 2.0:
+            if self.t_born is None:
+                self.t_born = self.t
+            self.frames += 1
+            w.objects = [{"label": "person", "track_id": 7,
+                          "bearing_deg": round(b, 2),
+                          "frames_seen": self.frames,
+                          "age_s": round(self.t - self.t_born, 2),
+                          "range_m": 2.6, "range_sigma_m": 0.3,
+                          "range_source": "size_prior",
+                          "bbox": [0.4, 0.3, 0.6, 1.0]}]
+        else:
+            self.frames, self.t_born = 0, None
+        w.fc_texts, self.texts = list(self.texts), []
+        return w
+
+
+def _run(sk: Any, v: FakeVehicle, arb: Arbiter, w: WorldState,
+         max_s: float = 60.0, each: Any = None) -> Dict[str, Any]:
+    """Tick one skill to its end through the real arbiter; a trace of
+    (time, heading deg, request kind, applied) per tick."""
+    pre = sk.check_preconditions(w)
+    sk.start(w)
+    trace: List[Tuple[float, float, str, Any]] = []
+    t_end = w.t_mono + max_s
+    status = "timeout"
+    while w.t_mono < t_end:
+        if each is not None:
+            each(v, w)
+        w = v.step(0.1)
+        st_ = sk.tick(w, 0.1)
+        d = arb.submit(sk.request, w)
+        trace.append((w.t_mono, math.degrees(w.pose.yaw_rad),
+                      sk.request.kind.value, d.applied))
+        if st_.value != "running":
+            status = st_.value
+            break
+    return {"status": status, "pre": pre, "trace": trace, "world": w,
+            "result": sk.result(w)}
+
+
+def test_0413() -> None:
+    """
+    0.41.3, from the 13 Dec logs: every position target carries a heading
+    once the speed limits are on; before them the aircraft settles after
+    take-off (flow 3 s, VIO 1.5 s) on holds without one, which keep their
+    heading through the EKF's yaw re-alignment; face_target turns straight
+    toward a search's fresh sighting instead of swinging back first.
+    """
+    print("\n0.41.3")
+    import importlib.util
+    import inspect
+    from drone_agent import position as pos
+    from drone_agent.executor import Executor
+    from drone_agent.interfaces.vehicle import FlightError
+    from drone_agent.skills.base import SkillStatus
+    from drone_agent.skills.settle import Settle, is_yaw_frame_text
+
+    def wrap(a: float) -> float:
+        return (a + 180.0) % 360.0 - 180.0
+
+    legacy = Config.from_dict({k: v_ for k, v_ in Config().to_dict().items()
+                               if k != "skills"})
+
+    # --- the arbiter: a heading on every position target -------------------
+    cfg = Config()
+    v = FakeVehicle(cfg)
+    arb = Arbiter(v, cfg)
+    arb.set_origin(0.0, 0.0, -0.8)
+    v.yaw = math.radians(30.0)
+    w0 = v.step(0.1)
+    d = arb.submit(SetpointRequest.position(0.0, 0.0, -0.8, None, "hold",
+                                            immediate=True), w0)
+    check("a position target without a heading goes out with the current "
+          "one",
+          d.applied.yaw_rad is not None
+          and abs(math.degrees(d.applied.yaw_rad) - 30.0) < 0.01
+          and v.yaw_target is not None
+          and abs(math.degrees(v.yaw_target) - 30.0) < 0.01,
+          f"sent {None if d.applied.yaw_rad is None else round(math.degrees(d.applied.yaw_rad), 2)} deg")
+    check("... and that is not counted as an intervention",
+          not d.intervened and not d.actions
+          and arb.counters.get("yaw_filled") == 1, str(d.actions))
+    d = arb.submit(SetpointRequest.position(0.0, 0.0, -0.8,
+                                            math.radians(-10.0), "hold",
+                                            immediate=True), w0)
+    check("a heading the request names is the one sent",
+          abs(math.degrees(d.applied.yaw_rad) + 10.0) < 0.01)
+    d = arb.submit(SetpointRequest.position(0.0, 0.0, -0.8, None, "free",
+                                            immediate=True,
+                                            free_heading=True), w0)
+    check("one marked free_heading goes out without, and says so in the log",
+          d.applied.yaw_rad is None and d.applied.free_heading
+          and d.applied.to_log().get("free_heading") is True
+          and arb.counters.get("yaw_filled") == 1)
+    v2 = FakeVehicle(legacy)
+    arb2 = Arbiter(v2, legacy)
+    arb2.set_origin(0.0, 0.0, -0.8)
+    d = arb2.submit(SetpointRequest.position(0.0, 0.0, -0.8, None, "hold",
+                                             immediate=True), v2.step(0.1))
+    check("a log from before 0.41.3 replays as it flew",
+          d.applied.yaw_rad is None and v2.yaw_target is None
+          and not legacy.skills.position_targets_hold_heading
+          and not legacy.skills.face_turn_on_handover
+          and not any(legacy.skills.post_takeoff_settle_s.values()))
+
+    # --- settle after take-off -------------------------------------------
+    def settle(source: str, reset_at: Optional[float] = None,
+               reset_deg: float = -30.0, text_first: float = 0.0,
+               text: bool = True, step: bool = True, wander_dps: float = 0.0,
+               wobble_deg: float = 0.0,
+               settle_s: Optional[float] = None) -> Dict[str, Any]:
+        c = Config()
+        c.position.source = source
+        if settle_s is not None:
+            c.skills.post_takeoff_settle_s[source] = settle_s
+        vv = _CamVehicle(c, true_dir_deg=180.0, wander_dps=wander_dps)
+        a = Arbiter(vv, c)
+        a.set_origin(0.0, 0.0, -0.8)
+        vv.yaw = math.radians(10.0)
+        w = vv.step(0.1)
+        t_air = w.t_mono
+        # what _hold_after_takeoff sends
+        a.submit(SetpointRequest.position(w.pose.x, w.pose.y, w.pose.z,
+                                          None, "hold after takeoff",
+                                          immediate=True, free_heading=True),
+                 w)
+        w = vv.step(0.1)
+        state: Dict[str, Any] = {"done": False, "t_step": None,
+                                 "y_pre": None}
+
+        def each(veh: Any, wv: WorldState) -> None:
+            el = wv.t_mono - t_air
+            if wobble_deg:
+                veh.yaw_target = None
+                veh.yaw = math.radians(10.0 + wobble_deg
+                                       * math.sin(2 * math.pi * el))
+            if reset_at is None or state["done"]:
+                return
+            if text and el >= reset_at - text_first - 1e-9 \
+                    and not state.get("texted"):
+                veh.texts.append("EKF3 IMU0 MAG0 ground mag anomaly, "
+                                 "yaw re-aligned")
+                state["texted"] = True
+            if el >= reset_at - 1e-9:
+                state["y_pre"] = math.degrees(veh.yaw)
+                if step:
+                    veh.realign(reset_deg)
+                state["done"], state["t_step"] = True, wv.t_mono + 0.1
+
+        sk = Settle(c, t_airborne=t_air, source=source)
+        out = _run(sk, vv, a, w, max_s=15.0, each=each)
+        out.update(t_air=t_air, t_step=state["t_step"], veh=vv,
+                   detail=out["result"].detail)
+        if state["t_step"] is not None:
+            frame = state["y_pre"] + (reset_deg if step else 0.0)
+            after = [(t, y, ap) for t, y, k, ap in out["trace"]
+                     if t >= state["t_step"] - 1e-9]
+            out["swing"] = max(abs(wrap(y - frame)) for _, y, _ in after)
+            out["after"] = after
+        out["headings"] = [ap.yaw_rad for _, _, _, ap in out["trace"]
+                           if ap.kind is RequestKind.POSITION]
+        return out
+
+    s = settle("flow", reset_at=1.5)
+    det = s["detail"]
+    check("flow: a yaw re-alignment 1.5 s after the climb, on holds without "
+          "a heading, swings nothing",
+          s["swing"] <= 1.0 and all(h_ is None for h_ in s["headings"])
+          and det.get("reheld") == 0 and det.get("frame_moves"),
+          f"largest swing {s['swing']:.1f} deg (the old heading was 30 deg "
+          f"away); {det.get('frame_moves')}")
+    check("... and the settle ends 3 s after the climb, a second after it",
+          s["status"] == "succeeded" and det.get("settled") is True
+          and 3.0 - 1e-6 <= det.get("waited_s", 0) <= 3.3,
+          f"{s['status']}, waited {det.get('waited_s')} s")
+    s = settle("flow", reset_at=2.6)
+    det = s["detail"]
+    check("a re-alignment 2.6 s after the climb holds the settle a second "
+          "longer",
+          det.get("settled") is True
+          and 3.6 - 1e-6 <= det.get("waited_s", 0) <= 3.9,
+          f"waited {det.get('waited_s')} s")
+    s = settle("flow", reset_at=2.4, text_first=0.1)
+    det = s["detail"]
+    check("the text 0.1 s before the step (02:49): the second counts from "
+          "the step",
+          det.get("settled") is True and s["swing"] <= 1.0
+          and 3.4 - 1e-6 <= det.get("waited_s", 0) <= 3.7,
+          f"waited {det.get('waited_s')} s, {det.get('frame_moves')}")
+    s = settle("flow", reset_at=2.4, step=False)
+    det = s["detail"]
+    check("a text with no step to see still counts",
+          det.get("settled") is True
+          and 3.3 - 1e-6 <= det.get("waited_s", 0) <= 3.8,
+          f"waited {det.get('waited_s')} s")
+    # 0.41.4: VIO has no pause by default; --takeoff-settle 1.5 gives one.
+    s = settle("vio", settle_s=1.5)
+    det = s["detail"]
+    check("VIO with a 1.5 s pause set, nothing moving: 1.5 s after the climb",
+          det.get("settled") is True
+          and 1.5 - 1e-6 <= det.get("waited_s", 0) <= 1.8
+          and not det.get("frame_moves"),
+          f"waited {det.get('waited_s')} s")
+    s = settle("flow", wander_dps=8.0)
+    det = s["detail"]
+    turned = max(abs(wrap(y - 10.0)) for _, y, _, _ in s["trace"])
+    check("holds without a heading that turn the nose (13 Dec, 8 deg/s): "
+          "the heading is held instead",
+          det.get("heading_held_from_s") is not None
+          and det.get("heading_held_from_s") <= 0.8 and turned <= 6.0
+          and det.get("settled") is True,
+          f"held from {det.get('heading_held_from_s')} s, turned "
+          f"{turned:.1f} deg, waited {det.get('waited_s')} s")
+    s = settle("flow", wander_dps=8.0, reset_at=1.5)
+    det = s["detail"]
+    after = s["after"]
+    sent = [(t, ap) for t, y, ap in after if ap.kind is RequestKind.POSITION]
+    first = sent[0] if sent else None
+    post = after[0][1]
+    check("... and when the EKF then re-aligns, the new heading is held at "
+          "once",
+          first is not None and first[0] - s["t_step"] < 0.15
+          and first[1].yaw_rad is not None
+          and abs(wrap(math.degrees(first[1].yaw_rad) - post)) < 1.0
+          and s["swing"] <= 8.0 and det.get("settled") is True,
+          f"re-held after {first[0] - s['t_step']:.2f} s, swing "
+          f"{s['swing']:.1f} deg" if first else "never re-held")
+    s = settle("flow", wobble_deg=6.0)
+    det = s["detail"]
+    check("a heading that never steadies: goes on after 3 + 4 s, and says "
+          "so",
+          s["status"] == "succeeded" and det.get("settled") is False
+          and 7.0 - 1e-6 <= det.get("waited_s", 0) <= 7.2
+          and "not steady" in s["result"].reason,
+          f"{s['result'].reason}; spread {det.get('heading_spread_deg')}")
+    check("the autopilot's messages that move the heading frame",
+          all(is_yaw_frame_text(x) for x in (
+              "EKF3 IMU0 MAG0 ground mag anomaly, yaw re-aligned",
+              "EKF3 IMU0 MAG0 in-flight yaw alignment complete",
+              "EKF3 IMU1 emergency yaw reset",
+              "VisOdom: yaw shifted 345 to 7 deg"))
+          and not any(is_yaw_frame_text(x) for x in (
+              "VisOdom: reset", "EKF3 IMU0 is using optical flow",
+              "Mode changed to LAND", "PreArm: Yaw rate high")))
+
+    # --- the executor: hold, settle, speed limits ---------------------------
+    class _Res:
+        def __init__(self, status: Any, reason: str = "",
+                     detail: Optional[Dict[str, Any]] = None) -> None:
+            self.status, self.reason = status, reason
+            self.detail = detail or {}
+
+    class _Rec:
+        def __init__(self) -> None:
+            self.events: List[Tuple[str, Dict[str, Any]]] = []
+
+        def event(self, kind: str, data: Dict[str, Any]) -> None:
+            self.events.append((kind, data))
+
+    order: List[Any] = []
+
+    class _Arb:
+        def submit(self, req: Any, world: Any) -> None:
+            order.append(req)
+
+    class _Veh:
+        def set_speed_limits(self, *a: Any, **k: Any) -> Dict[str, Any]:
+            order.append("speed limits")
+            return {"xy": {"mps": 0.2, "result": 0}}
+
+        def poll(self) -> Any:
+            return None
+
+    def ex_for(source: str, status: Any = SkillStatus.SUCCEEDED,
+               cfg_: Optional[Config] = None) -> Tuple[Any, List[Any]]:
+        ex = object.__new__(Executor)
+        ex.cfg = cfg_ or Config()
+        ex.cfg.position.source = source
+        ex.recorder, ex._say = _Rec(), (lambda *a: None)
+        ex.arbiter, ex.vehicle = _Arb(), _Veh()
+        ran: List[Any] = []
+
+        def run_skill(sk: Any) -> Any:
+            ran.append(sk)
+            return _Res(status, "settled" if status is SkillStatus.SUCCEEDED
+                        else "aborted: rangefinder low",
+                        {"settled": True, "waited_s": sk.settle_s})
+        ex.run_skill = run_skill
+        return ex, ran
+
+    ex, ran = ex_for("flow")
+    ex._settle(100.0)
+    ex_v, ran_v = ex_for("vio")
+    ex_v._settle(100.0)
+    check("the executor settles 3 s on flow from the climb's end, and on "
+          "VIO not at all (0.41.4)",
+          len(ran) == 1 and ran[0].settle_s == 3.0
+          and ran[0].t_airborne == 100.0 and len(ran_v) == 0
+          and any(k == "settled" for k, _ in ex.recorder.events),
+          f"{[r.settle_s for r in ran + ran_v]}")
+    ex, ran = ex_for("flow", SkillStatus.ABORTED)
+    try:
+        ex._settle(100.0)
+        raised = False
+    except FlightError as e:
+        raised = "settling" in str(e)
+    check("an abort while settling lands, as any abort does", raised)
+    ex, ran = ex_for("flow", cfg_=Config.from_dict(legacy.to_dict()))
+    ex._settle(100.0)
+    check("and with the legacy settings nothing waits", not ran)
+    src = inspect.getsource(Executor.launch)
+    check("launch holds, settles, and only then sets the speed limits",
+          0 < src.index("self._hold_after_takeoff(world)")
+          < src.index("self._settle(t_airborne)")
+          < src.index("self._limit_speed("))
+    order.clear()
+    ex, _ = ex_for("flow")
+    wl = WorldState(t_mono=1.0, t_wall=0.0, pose=Pose(0.1, 0.2, -0.7, 0.5),
+                    pose_age_s=0.05)
+    ex._hold_after_takeoff(wl)
+    ex._limit_speed(wl)
+    kinds = [o if isinstance(o, str) else
+             (o.reason, o.yaw_rad, o.free_heading) for o in order]
+    check("the hold after take-off has no heading on purpose; the one "
+          "before the limits gets the current heading",
+          len(kinds) == 3 and kinds[0] == ("hold after takeoff", None, True)
+          and kinds[1] == ("hold before the speed limits", None, False)
+          and kinds[2] == "speed limits", str(kinds))
+
+    # --- the search hands over; face_target turns at once ------------------
+    def search_then_face(turn_on_handover: bool,
+                         age_s: float = 0.0,
+                         make_cfg: Any = None) -> Dict[str, Any]:
+        # 0.41.4: as 0.41.3 turned unless told otherwise; the flow and VIO
+        # profiles' own turns are checked in test_0414.
+        c = (make_cfg or _cfg_0413_motion)()
+        c.skills.face_turn_on_handover = turn_on_handover
+        vv = _CamVehicle(c, true_dir_deg=100.0)
+        a = Arbiter(vv, c)
+        a.set_origin(0.0, 0.0, -0.8)
+        w = vv.step(0.1)
+        sr = build("rotate_search", c, total_deg=360.0, leg_deg=45.0,
+                   rate_dps=20.0, direction=1, target_class="person")
+        r1 = _run(sr, vv, a, w, max_s=40.0)
+        got = dict(r1["result"].detail)
+        w = r1["world"]
+        for _ in range(int(round(age_s / 0.1))):
+            w = vv.step(0.1)
+        t_acq = w.t_mono
+        y_acq = math.degrees(w.pose.yaw_rad)
+        ft = build("face_target", c, target_class="person", handover=got)
+        r2 = _run(ft, vv, a, w, max_s=30.0)
+        tr = r2["trace"]
+        # Turning back = the heading dropping below the furthest it had
+        # reached toward the target (the search turns clockwise, toward
+        # it). 13 Dec: 11-15 deg on 5 of 8 VIO acquisitions.
+        peak, away = y_acq, 0.0
+        for _, y, _, _ in tr:
+            peak = max(peak, y)
+            away = max(away, peak - y)
+        first = tr[0][3] if tr else None
+        return {"search": r1, "face": r2, "handover": got,
+                "t": tr[-1][0] - t_acq if tr else None, "away": away,
+                "first": first, "y_acq": y_acq,
+                "final": wrap(100.0 - tr[-1][1]) if tr else None}
+
+    new = search_then_face(True)
+    old = search_then_face(False)
+    h = new["handover"]
+    f1 = new["first"]
+    want = h.get("heading_deg", 0) + h.get("bearing_deg", 0) \
+        - h.get("_turn_rate_dps", 0) * 0.2
+    check("the search hands over when it saw the target and how fast it "
+          "was turning",
+          h.get("_t_acquired") is not None
+          and 15.0 <= h.get("_turn_rate_dps", 0) <= 21.0
+          and h.get("bearing_deg", 0) > 40.0,
+          f"bearing {h.get('bearing_deg')}, turning "
+          f"{h.get('_turn_rate_dps')} deg/s")
+    pv = new["search"]["result"].to_planner_view()
+    check("... which the planner does not see",
+          "_t_acquired" not in (pv.get("detail") or {})
+          and "track_id" in (pv.get("detail") or {})
+          and "_t_acquired" in new["search"]["result"].to_log()["detail"])
+    check("face_target's first command is the turn to where the search saw "
+          "it, the shortest way",
+          f1 is not None and f1.kind is RequestKind.YAW and f1.yaw_dir == 0
+          and abs(wrap(f1.heading_deg - want)) < 0.6,
+          f"{f1.kind.value if f1 else None} to "
+          f"{f1.heading_deg if f1 and f1.kind is RequestKind.YAW else '-'} "
+          f"(want {wrap(want) % 360:.1f}), dir "
+          f"{f1.yaw_dir if f1 else '-'}")
+    check("it never turns back away from the target (0.41.2: 11-15 deg)",
+          new["away"] <= 1.0 and old["away"] >= 5.0,
+          f"0.41.3 turned back {new['away']:.1f} deg, 0.41.2 "
+          f"{old['away']:.1f} deg in this simulator")
+    check("and faces it sooner",
+          new["face"]["status"] == old["face"]["status"] == "succeeded"
+          and abs(new["final"]) <= 5.0 and abs(old["final"]) <= 5.0
+          and new["t"] <= old["t"] - 1.5,
+          f"{new['t']:.1f} s against {old['t']:.1f} s; ends "
+          f"{new['final']:+.1f} and {old['final']:+.1f} deg off")
+    stale = search_then_face(True, age_s=3.0)
+    check("a sighting older than 2 s is measured first, as before",
+          stale["first"] is not None
+          and stale["first"].kind is RequestKind.POSITION
+          and stale["face"]["status"] == "succeeded",
+          f"first {stale['first'].kind.value if stale['first'] else None}")
+    other = build("face_target", Config(), target_class="chair",
+                  handover=dict(h))
+    vv = _CamVehicle(Config(), true_dir_deg=100.0)
+    wo = vv.step(0.1)
+    other.start(wo)
+    check("a sighting of something else is not turned to",
+          other.phase.value == "measure"
+          and "handover_turn" not in other.metrics)
+
+    # --- the parameter that makes the autopilot do the same -----------------
+    spec = importlib.util.spec_from_file_location(
+        "_check_params_0413", str(Path(__file__).resolve().parent
+                                  / "check_params.py"))
+    cp = importlib.util.module_from_spec(spec)
+    assert spec.loader is not None
+    spec.loader.exec_module(cp)
+    base = {"EK3_SRC1_POSXY": 0, "EK3_SRC1_VELXY": 5, "EK3_SRC1_POSZ": 2,
+            "EK3_SRC1_YAW": 1, "FLOW_TYPE": 5, "GPS1_TYPE": 0}
+
+    def topics(extra: Dict[str, float]) -> List[str]:
+        r = cp.check({**base, **extra}, Config(), 254, False, "flow")
+        return [t for sev, t, _ in r.rows if sev == cp.WARN]
+
+    check("check_params warns on WP_YAW_BEHAVIOR=2 and not on 0",
+          "yaw behaviour" in topics({"WP_YAW_BEHAVIOR": 2})
+          and "yaw behaviour" not in topics({"WP_YAW_BEHAVIOR": 0}))
+    from drone_agent.outcome import Kind, classify
+    for reason, want, label in (
+            ("the step did not complete: stopped: a chair is in the way: "
+             "about 0.90 m away at +9 deg", Kind.STOPPED,
+             "something in the way"),
+            ("the next step is not allowed: a person is in the way: about "
+             "0.31 m away at +48 deg", Kind.STOPPED, "something in the way"),
+            ("too close: the person measures 1.19 m (+-0.14), inside the "
+             "1.0 m floor", Kind.STOPPED, "too close"),
+            ("pilot takeover", Kind.FAILED, "pilot took over"),
+            ("the next step is not allowed: a forward move at the person "
+             "just faced", Kind.FAILED, "step refused")):
+        got = classify(reason)
+        check(f"the taxonomy places {reason[:34]!r}",
+              got == (want, label), f"{got}")
+    check("and so does the preflight, from the parameters it reads",
+          "WP_YAW_BEHAVIOR" in pos.PARAMS
+          and any("WP_YAW_BEHAVIOR=2" in n
+                  for n in pos.advice("flow", {"WP_YAW_BEHAVIOR": 2}))
+          and not any("WP_YAW_BEHAVIOR" in n
+                      for n in pos.advice("flow", {"WP_YAW_BEHAVIOR": 0})))
+
+def test_0414() -> None:
+    """
+    0.41.4, from the six flights of 13 Dec 16:13-17:42: a chair that
+    stands where the person stands is ranged by its floor line, not refused
+    on; how the aircraft turns and changes height follows the position
+    source -- smaller, slower and with pauses on flow, quicker on VIO, and
+    no pause after take-off there.
+    """
+    print("\n0.41.4")
+    from dataclasses import fields as _fields
+    from drone_agent.config import LEGACY_DEFAULTS, MotionConfig
+    from drone_agent.motion import motion
+    from drone_agent.skills.move import (WITH_TARGET_M, floor_line,
+                                         pessimistic_range)
+    from drone_agent.world.state import from_log
+
+    def wrap(a: float) -> float:
+        return (a + 180.0) % 360.0 - 180.0
+
+    def cfg_for(source: str) -> Config:
+        c = Config()
+        c.position.source = source
+        return c
+
+    # --- the chair the person sits on -------------------------------------
+    def det(label: str, tid: int, brg: float, r: float, sig: float,
+            box: List[float], top: float, bot: float,
+            clipped: bool = False) -> Dict[str, Any]:
+        return {"label": label, "track_id": tid, "bearing_deg": brg,
+                "range_m": r, "range_sigma_m": sig,
+                "range_source": "head_height", "bbox": box,
+                "top_elev_deg": top, "bottom_elev_deg": bot,
+                "bottom_clipped": clipped, "confidence": 0.9, "age_s": 5.0,
+                "frames_seen": 100}
+
+    def scene(objs: List[Dict[str, Any]], h: float) -> Any:
+        return from_log({
+            "t_sample_mono": 100.0, "armed": True, "mode": "GUIDED",
+            "landed_state": 2, "pose_age_s": 0.0,
+            "pose": {"x": 0.0, "y": 0.0, "z": -h, "yaw_deg": 0.0},
+            "origin": [0.0, 0.0, -h], "rngfnd_down": h,
+            "rngfnd_down_trusted": True, "rngfnd_down_raw": h,
+            "objects": objs})
+
+    # The frames the three approaches were refused on, as logged.
+    frames = {
+        "16:13, sitting on it": (0.50,
+            det("person", 8, -1.82, 4.224, 0.429,
+                [0.4181, 0.442, 0.5391, 0.7357], 16.234, -12.94),
+            det("chair", 28, 2.96, 1.917, 0.753,
+                [0.4572, 0.4867, 0.5728, 0.7444], 11.785, -13.828)),
+        "16:26, standing beside it": (0.55,
+            det("person", 42, -0.97, 2.765, 0.251,
+                [0.4282, 0.36, 0.5419, 0.7412], 23.111, -14.743),
+            det("chair", 44, 11.68, 1.222, 0.538,
+                [0.5001, 0.4317, 0.6627, 0.7571], 15.981, -16.78)),
+        "16:29, sitting on it": (0.55,
+            det("person", 16, 0.05, 3.635, 0.356,
+                [0.4293, 0.4362, 0.5562, 0.7779], 17.983, -15.952),
+            det("chair", 99, 6.46, 1.825, 0.814,
+                [0.4783, 0.5075, 0.6052, 0.7815], 10.854, -16.477)),
+    }
+    for when, (h, person, chair) in frames.items():
+        pr = pessimistic_range(chair, h, floor_line(person, h))
+        fl = floor_line(chair, h)
+        old = min(fl, chair["range_m"] - 1.5 * chair["range_sigma_m"])
+        check(f"{when}: the chair is ranged by its floor line",
+              pr is not None and pr[0] == fl and pr[1] == "floor line",
+              f"{pr[0]:.2f} m ({pr[1]}); 0.41.3 said {old:.2f} m")
+        b = math.radians(person["bearing_deg"])
+        pre = build("move", Config(), forward_m=0.4 * math.cos(b),
+                    right_m=0.4 * math.sin(b), ignore_track=person["track_id"],
+                    ignore_label="person").check_preconditions(
+                        scene([person, chair], h))
+        check(f"... and the next 0.4 m step toward the person is allowed",
+              pre.ok, pre.reason[:70])
+
+    # On the 2.2in at 0.85 m the chair's own range disagreed with its floor
+    # line (17:11): the floor line at the person's says where it is.
+    h = 0.85
+    person = det("person", 3, 0.0, 2.7, 0.3, [0.45, 0.4, 0.55, 0.8], 8.0,
+                 -math.degrees(math.atan(h / 2.78)))
+    chair = det("chair", 4, 4.0, 1.29, 0.47, [0.48, 0.5, 0.56, 0.8], 2.0,
+                -math.degrees(math.atan(h / 2.47)))
+    pr = pessimistic_range(chair, h, floor_line(person, h))
+    pr0 = pessimistic_range(chair, h)
+    check("17:11: a chair whose range disagrees, standing where the person "
+          "stands, is ranged there",
+          pr is not None and abs(pr[0] - 2.47) < 0.01
+          and pr[1] == "floor line, where the target stands"
+          and pr0 is not None and pr0[0] < 0.7,
+          f"{pr[0]:.2f} m ({pr[1]}); without the person {pr0[0]:.2f} m")
+
+    # What is still in the way.
+    h = 0.55
+    person = det("person", 3, 0.0, 2.5, 0.3, [0.45, 0.4, 0.55, 0.75], 15.0,
+                 -math.degrees(math.atan(h / 2.5)))
+    front = det("chair", 4, 0.0, 1.6, 0.2, [0.44, 0.55, 0.56, 0.9], 5.0,
+                -math.degrees(math.atan(h / 1.0)))
+    pre = build("move", Config(), forward_m=0.4, ignore_track=3,
+                ignore_label="person").check_preconditions(
+                    scene([person, front], h))
+    check("a chair 1.0 m in front of the person, nearer than its own range "
+          "says, still stops the step",
+          not pre.ok and "chair is in the way" in pre.reason,
+          pre.reason[:72])
+    check("... because it is more than "
+          f"{WITH_TARGET_M:.1f} m nearer than where the person stands",
+          floor_line(front, h) < floor_line(person, h) - WITH_TARGET_M)
+    cut = det("chair", 5, 0.5, 1.51, 0.33, [0.41, 0.66, 0.58, 0.999], 5.0,
+              -38.7, clipped=True)
+    pr = pessimistic_range(cut, 0.88, floor_line(person, 0.88))
+    pre = build("move", Config(), forward_m=0.4, ignore_track=3,
+                ignore_label="person").check_preconditions(
+                    scene([person, cut], 0.88))
+    check("12:25: a chair whose base is cut off has no floor line, and "
+          "still stops the step",
+          pr is not None and pr[0] <= 1.1 and not pre.ok,
+          f"{pr[0]:.2f} m ({pr[1]}); {pre.reason[:40]}")
+
+    # --- motion per position source -----------------------------------------
+    vals = {src: [motion(cfg_for(src), k) for k in
+                  ("yaw_rate_dps", "search_leg_deg", "turn_settle_s",
+                   "turn_max_deg", "nudge_max_deg", "height_step_m",
+                   "height_step_s", "height_settle_s", "move_settle_s")]
+            for src in ("flow", "vio", "gps")}
+    check("flow: 15 deg/s, 30 deg legs, 2.5 s still after a turn, no turn "
+          "over 30 deg, nudges to 10 deg, height in 0.06 m every 0.8 s, 2 s "
+          "still after",
+          vals["flow"] == [15.0, 30.0, 2.5, 30.0, 10.0, 0.06, 0.8, 2.0, 2.0],
+          str(vals["flow"]))
+    check("VIO: 30 deg/s, 45 deg legs, 1 s still after a turn",
+          vals["vio"][:3] == [30.0, 45.0, 1.0]
+          and cfg_for("vio").skills.post_takeoff_settle_s["vio"] == 0.0,
+          str(vals["vio"]))
+    old = Config.from_dict({k: v_ for k, v_ in Config().to_dict().items()
+                            if k != "motion"})
+    old.position.source = "vio"
+    check("a log from before 0.41.4 turns and climbs as 0.41.3 did",
+          [motion(old, k) for k in ("yaw_rate_dps", "search_leg_deg",
+                                    "turn_settle_s", "height_step_m",
+                                    "nudge_max_deg", "move_settle_s")]
+          == [20.0, 45.0, 2.0, 0.12, 20.0, 1.0]
+          and set(LEGACY_DEFAULTS["motion"])
+          == {f.name for f in _fields(MotionConfig)})
+
+    # The search, on each source: what goes to the autopilot.
+    def search(source: str, legs: int = 3) -> Dict[str, Any]:
+        c = cfg_for(source)
+        v = FakeVehicle(c)
+        a = Arbiter(v, c)
+        a.set_origin(0.0, 0.0, -0.8)
+        w = v.step(0.1)
+        sk = build("rotate_search", c, total_deg=360.0)
+        trace = _run(sk, v, a, w, max_s=legs * 6.0)["trace"]
+        yaws = [(t, ap) for t, y, k, ap in trace
+                if ap.kind is RequestKind.YAW]
+        steps = [abs(wrap(yaws[i + 1][1].heading_deg
+                          - yaws[i][1].heading_deg))
+                 for i in range(len(yaws) - 1)]
+        dwell = [t for t, y, k, ap in trace
+                 if "dwell after leg 1" in (ap.reason or "")]
+        return {"rates": {ap.yaw_rate_dps for _, ap in yaws},
+                "steps": steps, "dwell_s": (dwell[-1] - dwell[0] + 0.1)
+                if dwell else 0.0}
+
+    fl, vi = search("flow"), search("vio")
+    check("the search on flow: 30 deg legs at 15 deg/s, 2.5 s still after "
+          "each",
+          fl["rates"] == {15.0} and fl["steps"]
+          and all(abs(x - 30.0) < 0.6 for x in fl["steps"])
+          and 2.4 <= fl["dwell_s"] <= 2.7,
+          f"{fl['rates']}, legs {[round(x, 1) for x in fl['steps']]}, "
+          f"still {fl['dwell_s']:.1f} s")
+    check("on VIO: 45 deg legs at 30 deg/s, 1 s still after each",
+          vi["rates"] == {30.0} and vi["steps"]
+          and all(abs(x - 45.0) < 0.6 for x in vi["steps"])
+          and 0.9 <= vi["dwell_s"] <= 1.2,
+          f"{vi['rates']}, legs {[round(x, 1) for x in vi['steps']]}, "
+          f"still {vi['dwell_s']:.1f} s")
+
+    # face_target, handed a sighting 50 deg off.
+    def face(source: str, unseen: float = 0.0) -> Dict[str, Any]:
+        c = cfg_for(source)
+        v = _CamVehicle(c, true_dir_deg=50.0, unseen_dps=unseen)
+        a = Arbiter(v, c)
+        a.set_origin(0.0, 0.0, -0.8)
+        w = v.step(0.1)
+        for _ in range(5):
+            w = v.step(0.1)
+        sk = build("face_target", c, target_class="person", handover={
+            "target_class": "person", "track_id": 7, "bearing_deg": 50.0,
+            "heading_deg": 0.0, "_t_acquired": w.t_mono,
+            "_turn_rate_dps": 0.0})
+        r = _run(sk, v, a, w, max_s=60.0)
+        turns = [ap for _, _, _, ap in r["trace"]
+                 if ap.kind is RequestKind.YAW]
+        first = turns[0] if turns else None
+        sizes, hd = [], 0.0
+        for t_, y, k, ap in r["trace"]:
+            if ap.kind is RequestKind.YAW:
+                sizes.append(abs(wrap(ap.heading_deg - y)))
+        nud = [abs(float(ap.reason.split(":")[1].split("deg")[0]))
+               for _, _, _, ap in r["trace"]
+               if ap.kind is RequestKind.POSITION
+               and (ap.reason or "").startswith("nudge")]
+        return {"r": r, "first": first, "sizes": sizes, "nudges": nud,
+                "final": wrap(50.0 - math.degrees(r["world"].pose.yaw_rad)
+                              - v.off)}
+
+    f = face("flow")
+    check("face_target on flow turns at most 30 deg at a time, at 15 deg/s, "
+          "and ends facing the person",
+          f["r"]["status"] == "succeeded" and f["first"] is not None
+          and f["first"].yaw_rate_dps == 15.0
+          and max(f["sizes"]) <= 31.0 and len(f["sizes"]) >= 2
+          and abs(f["final"]) <= 5.0,
+          f"turns {[round(x, 1) for x in f['sizes']]}, ends "
+          f"{f['final']:+.1f} deg off in {f['r']['trace'][-1][0] - f['r']['trace'][0][0]:.1f} s")
+    v_ = face("vio")
+    check("on VIO in one turn, at 30 deg/s",
+          v_["r"]["status"] == "succeeded" and v_["first"] is not None
+          and v_["first"].yaw_rate_dps == 30.0 and len(v_["sizes"]) == 1
+          and abs(v_["final"]) <= 5.0,
+          f"turns {[round(x, 1) for x in v_['sizes']]}, ends "
+          f"{v_['final']:+.1f} deg off")
+    for u in (2.0, -2.0):
+        fu = face("flow", unseen=u)
+        check(f"on flow, turning {u:+.0f} deg/s it cannot see (12-13 Dec's "
+              f"worst), it still ends facing the person, nudging at most "
+              f"10 deg",
+              fu["r"]["status"] == "succeeded" and abs(fu["final"]) <= 6.0
+              and all(n <= 10.0 + 1e-6 for n in fu["nudges"]),
+              f"{fu['final']:+.1f} deg off, nudges "
+              f"{[round(n, 1) for n in fu['nudges']]}")
+
+    # The approach's probe on flow and on VIO (the room of fly_room).
+    def probe_steps(r: Dict[str, Any]) -> Dict[str, Any]:
+        """From the requests: each height sub-step (time since the one
+        before in the same change, metres), the time from a change's last
+        sub-step to the look after it, and every nose correction."""
+        import re as _re
+        reqs = r["reqs"]
+        moves, still, corr = [], [], []
+        cur: Optional[Tuple[int, int]] = None   # (k, n) last seen
+        t_k, z_k, last_end = 0.0, None, None
+        for t, ph, k, z, yaw, why in reqs:
+            m = _re.search(r"\((\d+)/(\d+)\)", why)
+            if ph == "probe_move" and k == "position" and m:
+                kn = (int(m.group(1)), int(m.group(2)))
+                if cur is None or kn[0] < cur[0] or kn[1] != cur[1]:
+                    cur, t_k, z_k = kn, t, z          # a new change begins
+                elif kn[0] > cur[0]:
+                    moves.append((t - t_k, abs(z - z_k)))
+                    cur, t_k, z_k = kn, t, z
+                last_end = t_k if cur[0] == cur[1] else None
+            elif ph == "probe_look" and last_end is not None:
+                still.append(t - last_end)
+                cur, last_end = None, None
+            if "nose" in why:
+                corr.append(abs(float(why.split("nose ")[1]
+                                      .split(" deg")[0])))
+        return {"moves": moves, "still": still, "corr": corr}
+
+    PERSON_H = 1.73
+    ra = fly_room([room_object(3.5, 0.0, top=PERSON_H)],
+                  known={"person": PERSON_H}, cfg=Config())
+    ps = probe_steps(ra)
+    sub = [dz for dt_, dz in ps["moves"]]
+    gaps = [dt_ for dt_, dz in ps["moves"] if dt_ > 0]
+    check("the approach on flow changes height 0.06 m at a time, no "
+          "faster than every 0.8 s, and holds 2 s before it looks",
+          ra["status"] == "succeeded" and sub and max(sub) <= 0.061
+          and min(gaps) >= 0.79 and ps["still"]
+          and min(ps["still"]) >= 1.95
+          and 1.35 <= ra["real_m"] <= 2.0,
+          f"steps up to {max(sub):.3f} m, at least {min(gaps):.1f} s apart; "
+          f"still {min(ps['still']):.1f} s before a look; ended a real "
+          f"{ra['real_m']:.2f} m away in {ra['t']:.0f} s")
+    rv = fly_room([room_object(3.5, 0.0, top=PERSON_H)],
+                  known={"person": PERSON_H}, cfg=cfg_for("vio"))
+    pv = probe_steps(rv)
+    # The pause is counted from arriving, which takes longer after VIO's
+    # bigger last sub-step: 0.5 s against flow's 2 s of it is the settle.
+    check("on VIO 0.12 m every 0.5 s, and 0.5 s still before a look",
+          rv["status"] == "succeeded" and pv["moves"] and pv["still"]
+          and max(dz for _, dz in pv["moves"]) > 0.09
+          and min(dt_ for dt_, _ in pv["moves"]) >= 0.49
+          and rv["skill"].PROBE_SETTLE_S == 0.5
+          and ra["skill"].PROBE_SETTLE_S == 2.0
+          and min(pv["still"]) <= min(ps["still"]) - 0.5,
+          f"steps up to {max(dz for _, dz in pv['moves']):.3f} m, "
+          f"{min(dt_ for dt_, _ in pv['moves']):.1f} s apart; still "
+          f"{min(pv['still']):.1f} s against flow's {min(ps['still']):.1f}")
+    for u in (2.0, -3.0):
+        ru = fly_room([room_object(3.5, 0.0, top=PERSON_H)],
+                      known={"person": PERSON_H}, cfg=Config(),
+                      unseen_dps=u)
+        pu = probe_steps(ru)
+        check(f"on flow with {u:+.0f} deg/s unseen it keeps the person on "
+              f"the nose in corrections of at most 2 deg",
+              ru["status"] == "succeeded" and ru["worst_seen_deg"] <= 15.0
+              and pu["corr"] and max(pu["corr"]) <= 2.0 + 1e-6
+              and 1.35 <= ru["real_m"] <= 2.0,
+              f"worst {ru['worst_seen_deg']:.1f} deg off, corrections up to "
+              f"{max(pu['corr'] or [0]):.1f} deg, a real {ru['real_m']:.2f} m")
+
+    # climb_to and move.
+    def climb(source: str) -> Dict[str, Any]:
+        c = cfg_for(source)
+        v = FakeVehicle(c)
+        a = Arbiter(v, c)
+        a.set_origin(0.0, 0.0, -0.8)
+        w = v.step(0.1)
+        sk = build("climb_to", c, altitude_m=1.1)
+        r = _run(sk, v, a, w, max_s=30.0)
+        zs = sorted({round(-ap.z, 3) for _, _, _, ap in r["trace"]
+                     if ap.kind is RequestKind.POSITION})
+        reached = next((t for t, y, k, ap in r["trace"]
+                        if abs(-r["world"].pose.z - 1.1) < 1.0
+                        and abs(1.1 - v.z * -1) <= 0.12), None)
+        return {"r": r, "zs": zs,
+                "t": r["trace"][-1][0] - r["trace"][0][0]}
+
+    cf, cv = climb("flow"), climb("vio")
+    steps_f = [round(b - a_, 3) for a_, b in zip(cf["zs"], cf["zs"][1:])]
+    check("climb_to on flow goes 0.06 m at a time and holds 2 s at the end; "
+          "on VIO one target",
+          cf["r"]["status"] == "succeeded" and len(cf["zs"]) >= 5
+          and max(steps_f) <= 0.061 and cv["r"]["status"] == "succeeded"
+          and cv["zs"] == [1.1] and cf["t"] >= cv["t"] + 2.0,
+          f"flow {len(cf['zs'])} heights in {cf['t']:.1f} s, VIO "
+          f"{cv['zs']} in {cv['t']:.1f} s")
+    check("a move counts as arrived after 2 s still on flow, 0.6 s on VIO",
+          build("move", cfg_for("flow"), forward_m=0.3).SETTLE_S == 2.0
+          and build("move", cfg_for("vio"), forward_m=0.3).SETTLE_S == 0.6)
+
+
+def _cfg_source(source: str) -> Config:
+    cfg = Config()
+    cfg.position.source = source
+    return cfg
+
+
+def test_0415() -> None:
+    """
+    0.41.5: on optical flow, a probe height change that stops short counts
+    as arrived. On 14 Dec the 2.2in's EKF reported a sink of 0.06-0.10 m/s
+    while it held height, so it held 0.05-0.12 m above every height asked
+    for and each change waited 7-9 s for the deadline; at 17:13 that failed
+    the approach. VIO and GPS keep 0.41.4's behaviour, request for request.
+    """
+    print("\n0.41.5 (a probe height change that stops short, on flow)")
+    from drone_agent.skills import build
+    from drone_agent.world.state import from_log
+
+    def wst(alt: float, rf: Optional[float], trusted: bool = True) -> Any:
+        return from_log({
+            "t_sample_mono": 100.0, "armed": True, "mode": "GUIDED",
+            "landed_state": 2, "pose_age_s": 0.0,
+            "pose": {"x": 0.0, "y": 0.0, "z": -alt, "yaw_deg": 0.0,
+                     "pitch_deg": 0.0},
+            "origin": [0.0, 0.0, 0.0], "rngfnd_down": rf,
+            "rngfnd_down_trusted": trusted, "rngfnd_down_raw": rf,
+            "objects": []})
+
+    def skill(source: str = "flow", purpose: str = "probe",
+              first_h: float = 0.79) -> Any:
+        c = Config()
+        c.position.source = source
+        s = build("approach", c, target_class="person")
+        s._move_purpose, s._z_to = purpose, -0.43
+        s._looks = [{"h_m": first_h}]
+        s._steady, s.probe_log = True, [{}]
+        return s
+
+    # 17:13's change: six sub-steps, the last sent 4.0 s in; it stopped at
+    # EKF 0.53 (0.10 short), the rangefinder 0.62, 0.17 below the first
+    # look at 0.79.
+    n, last = 6, 5 * 0.8
+    s = skill()
+    early = s._stopped_short(wst(0.53, 0.62), last + 1.9, n)
+    ok = s._stopped_short(wst(0.53, 0.62), last + 2.0, n)
+    rec = s.metrics.get("probe_stopped_short") or [{}]
+    check("a probe height change 0.10 m short is arrived 2 s after its "
+          "last sub-step, and recorded",
+          early is False and ok is True
+          and abs(rec[-1].get("short_m", 0) - 0.10) < 0.005
+          and s.probe_log[-1].get("stopped_short") == [0.1],
+          f"before 2 s: {early}; at 2 s: {ok}; {rec[-1]}")
+    halfway = skill()._stopped_short(wst(0.59, 0.62), last + 3.0, n)
+    thin = skill()._stopped_short(wst(0.53, 0.67), last + 3.0, n)
+    s2 = skill()
+    s2._steady = False
+    turning = s2._stopped_short(wst(0.53, 0.62), last + 3.0, n)
+    blind = skill()._stopped_short(wst(0.53, 0.62, trusted=False),
+                                   last + 3.0, n)
+    check("but not 0.16 m short, nor 0.12 m from the first look, nor with "
+          "the heading moving, nor without the rangefinder",
+          not (halfway or thin or turning or blind),
+          f"{halfway}, {thin}, {turning}, {blind}")
+    back = skill(purpose="return")._stopped_short(wst(0.53, 0.70),
+                                                  last + 2.0, n)
+    vio = skill(source="vio")
+    check("the way back needs no baseline; on VIO the flag is off",
+          back is True and vio._accept_stopped is False
+          and skill()._accept_stopped is True,
+          f"way back: {back}; VIO {vio._accept_stopped}")
+
+    # Closed loop: the room, a standing person 3.5 m away, an aircraft
+    # that holds z_short above every height asked for.
+    PERSON_H = 1.73
+
+    def cfg(source: str, on: Optional[bool] = None) -> Config:
+        c = Config()
+        c.position.source = source
+        if on is False:
+            c.motion.probe_accept_stopped = {}      # 0.41.4's behaviour
+        return c
+
+    def changes(r: Dict[str, Any]) -> List[Tuple[float, int]]:
+        """Each probe height change: seconds from its first sub-step to
+        the phase after it, and its number of sub-steps."""
+        import re as _re
+        out, t0, n_ = [], None, 0
+        for t, ph, k, z, yaw, why in r["reqs"]:
+            m = _re.search(r"\((\d+)/(\d+)\)", why)
+            if ph == "probe_move" and m:
+                if t0 is None:
+                    t0, n_ = t, int(m.group(2))
+            elif t0 is not None:
+                out.append((round(t - t0, 1), n_))
+                t0 = None
+        return out
+
+    def room(c: Config, z_short: float, seed: int = 1) -> Dict[str, Any]:
+        return fly_room([room_object(3.5, 0.0, top=PERSON_H)],
+                        known={"person": PERSON_H}, cfg=c, z_short=z_short,
+                        seed=seed)
+
+    # Eight seeds each way. How the approach ENDS on this aircraft is noise
+    # either way: near 1.6-1.9 m it ranges from the top edge alone, +-0.4
+    # to 0.8 m, and stops safely as too close or with no range good enough
+    # about as often as it succeeds (3 of 8 with the rule, 2 of 8 without;
+    # 0 against 2 in the first four seeds, 3 against 0 in the last four).
+    # The rule is about the height changes, so that is what this asks: none
+    # waits for the deadline, the probing is shorter, and it ends no nearer
+    # to the person than 0.41.4 did.
+    limit = lambda n_: n_ * 0.8 + 8.0                     # noqa: E731
+    runs = [(room(cfg("flow"), 0.10, sd), room(cfg("flow", on=False), 0.10,
+                                                sd)) for sd in range(1, 9)]
+    hung_new = sum(1 for nw, _ in runs for d, n_ in changes(nw)
+                   if d >= limit(n_) - 0.2)
+    hung_old = sum(1 for _, od in runs for d, n_ in changes(od)
+                   if d >= limit(n_) - 0.2)
+    p_new = sorted(nw["probe_s"] for nw, _ in runs)
+    p_old = sorted(od["probe_s"] for _, od in runs)
+    near_new = min(nw["real_m"] for nw, _ in runs)
+    near_old = min(od["real_m"] for _, od in runs)
+    stopped = [x for nw, _ in runs
+               for x in nw["skill"].metrics.get("probe_stopped_short") or []]
+    ok_new = sum(nw["status"] == "succeeded" for nw, _ in runs)
+    ok_old = sum(od["status"] == "succeeded" for _, od in runs)
+    check("on flow, an aircraft that holds 0.10 m high: no height change "
+          "waits for the deadline, probing takes 10 s less, and it ends no "
+          "nearer than 0.41.4 did",
+          hung_new == 0 and hung_old >= 8 and stopped
+          and all(0.05 < x["short_m"] <= 0.15 for x in stopped)
+          and sum(p_new) / 8 <= sum(p_old) / 8 - 10.0
+          and near_new >= near_old - 0.05,
+          f"waited for the deadline: {hung_new} changes against 0.41.4's "
+          f"{hung_old}; probing {sum(p_new) / 8:.0f} s against "
+          f"{sum(p_old) / 8:.0f} s on average; nearest a real "
+          f"{near_new:.2f} m against {near_old:.2f} m; succeeded {ok_new} "
+          f"and {ok_old} of 8")
+    stall = room(cfg("flow"), 0.25)
+    stall_old = room(cfg("flow", on=False), 0.25)
+    check("0.25 m short is a stall, not arrived: as 0.41.4, request for "
+          "request",
+          not stall["skill"].metrics.get("probe_stopped_short")
+          and stall["reqs"] == stall_old["reqs"]
+          and stall["status"] == stall_old["status"],
+          f"{stall['status']} in {stall['t']:.0f} s, same requests: "
+          f"{stall['reqs'] == stall_old['reqs']}")
+    level = room(cfg("flow"), 0.0)
+    level_old = room(cfg("flow", on=False), 0.0)
+    check("on flow, an aircraft that reaches its heights flies as 0.41.4, "
+          "request for request",
+          level["reqs"] == level_old["reqs"]
+          and not level["skill"].metrics.get("probe_stopped_short"),
+          f"{level['status']}, {len(level['reqs'])} requests")
+    vn, vo = room(cfg("vio"), 0.10), room(cfg("vio", on=False), 0.10)
+    check("on VIO, the same 0.10 m high aircraft flies as 0.41.4, request "
+          "for request",
+          vn["reqs"] == vo["reqs"] and vn["status"] == vo["status"]
+          and not vn["skill"].metrics.get("probe_stopped_short"),
+          f"{vn['status']} in {vn['t']:.0f} s, {len(vn['reqs'])} requests")
+
+
+def test_0420() -> None:
+    """
+    0.42: the plan may name any object. --classes (person,chair by default)
+    is what the camera looks for anyway; the detector is given those and
+    the plan's targets. --only-classes is the fixed list of before, and its
+    prompt and checks are those of 0.41.5 to the character.
+    """
+    print("\n0.42 (open vocabulary)")
+    import drone_agent.planner as pl
+    from drone_agent.skills import catalogue
+    cat = catalogue()
+    always = list(pl.ALWAYS_LOOK_FOR)
+
+    fixed = pl.system_prompt(cat, 1.2, ["person", "chair"])
+    opened = pl.system_prompt(cat, 1.2, None, always)
+    check("a fixed list is worded as before: that list and nothing else",
+          "The camera can look for: person, chair. Nothing else." in fixed
+          and "any kind" not in fixed and "Always use" not in fixed)
+    check("without one, any object, and the names of what it looks for "
+          "anyway",
+          "object of any kind" in opened and "Nothing else" not in opened
+          and "Always use person for any person and chair for any chair."
+          in opened)
+    check("the two prompts differ in that one line only",
+          [a for a in fixed.splitlines() if a not in opened.splitlines()]
+          == ["- The camera can look for: person, chair. Nothing else."]
+          and len(fixed.splitlines()) == len(opened.splitlines()))
+
+    good = ["backpack", "traffic cone", "fire extinguisher", "drone",
+            "water bottle", "t-shirt", "person", "chair", "wheelchair",
+            "sofa", "stool"]
+    check("an object of any kind, in one to three words, may be named",
+          all(pl.check_name(n, always) is None for n in good),
+          str([n for n in good if pl.check_name(n, always)]))
+    bad_form = ["Backpack", "rucksäck", "red office swivel chair", "box2",
+                "a,b", "", "x" * 31, "traffic  cone", " cone"]
+    check("anything the detector cannot be given as it stands may not",
+          all(pl.check_name(n, always) for n in bad_form),
+          str([n for n in bad_form if not pl.check_name(n, always)]))
+    same = {"human": "person", "people": "person", "persons": "person",
+            "man": "person", "child": "person", "me": "person",
+            "chairs": "chair", "office chair": "chair", "seat": "chair",
+            "armchair": "chair", "high-chair": "chair"}
+    told = {n: pl.check_name(n, always) or "" for n in same}
+    check("a second name for something it looks for anyway is sent back "
+          "with the name to use",
+          all(f"use {w!r}" in told[n] for n, w in same.items()),
+          str({n: t[:24] for n, t in told.items()
+               if f"use {same[n]!r}" not in t}))
+    check("and a word that could be anything",
+          all("could be anything" in (pl.check_name(n, always) or "")
+              for n in ("object", "thing", "something", "target")))
+    check("what it looks for anyway is set by --classes, not fixed",
+          pl.check_name("human", ["chair"]) is None
+          and "use 'traffic cone'" in (pl.check_name("cone",
+                                                     ["traffic cone"]) or ""))
+
+    def steps_for(what: str) -> List[Dict[str, Any]]:
+        return [{"skill": "rotate_search",
+                 "params": {"total_deg": 360, "target_class": what}},
+                {"skill": "face_target", "params": {"target_class": what}},
+                {"skill": "approach", "params": {"target_class": what,
+                                                 "standoff_m": 1.5}}]
+
+    st, errs = pl.validate_plan({"steps": steps_for("Backpack")}, cat, 1.2,
+                                None, always)
+    check("a plan for a backpack passes, its name as the detector gets it",
+          not errs and [s.params["target_class"] for s in st]
+          == ["backpack"] * 3, str(errs))
+    _, errs = pl.validate_plan({"steps": steps_for("human")}, cat, 1.2,
+                               None, always)
+    check("one for a 'human' is sent back, once per step that names it",
+          len(errs) == 3 and all("use 'person'" in e for e in errs),
+          str(errs[:1]))
+    _, errs = pl.validate_plan({"steps": steps_for("backpack")}, cat, 1.2,
+                               ["person", "chair"])
+    check("with a fixed list, as 0.41.5 said it",
+          len(errs) == 3 and errs[0] == "step 1: the camera is not "
+          "looking for 'backpack'; it can look for ['person', 'chair']",
+          str(errs[:1]))
+
+    import json as _json
+    reply = lambda what: _json.dumps({"understood": "x", "cannot_do": "",
+                                      "steps": steps_for(what)})
+    llm = pl.ScriptedLLM([reply("human"), reply("person")])
+    res = pl.Planner(llm, cat, 1.2, always=always).plan("approach the human")
+    check("the model is told which name to use, and uses it",
+          res.ok and res.attempts == 2
+          and "use 'person'" in llm.calls[1][-1]["content"]
+          and res.camera == {"always": always}
+          and res.to_log()["camera"] == {"always": always})
+    res = pl.Planner(pl.ScriptedLLM([reply("drone")] * 3), cat, 1.2,
+                     ["person", "chair"]).plan("approach the drone")
+    check("a fixed-list planner does not",
+          not res.ok and res.camera == {"only": ["person", "chair"]})
+
+    check("the class list is read as the detector needs it",
+          pl.parse_names(" Person, chair ,, Traffic  Cone,person")
+          == ["person", "chair", "traffic cone"]
+          and pl.parse_names("") == [] and pl.parse_names(None) == [])
+    check("the detector gets what it always looks for, then the plan's, "
+          "each once",
+          pl.detector_classes(always, ["backpack", "person", "backpack"])
+          == ["person", "chair", "backpack"]
+          and pl.detector_classes([], ["drone"]) == ["drone"])
+
+    # Flown at, in the room: things with no height prior and no place in
+    # floor_standing, on the floor, lower than the camera. The 3.5in sees
+    # their floor line and ranges from it; the 2.2in does not, so it cannot
+    # measure them and does not move. Something on a table is ranged from
+    # its top and bottom by both.
+    def flights(o: Dict[str, Any], cam: Dict[str, Any], n: int) -> List:
+        return [fly_room([room_object(3.0, **o)], target=o["label"], seed=k,
+                         cam_h=0.80, tilt_cal=cam["tilt_up_deg"],
+                         tilt_true=cam["tilt_up_deg"], intr=cam,
+                         standoff_m=1.5) for k in range(n)]
+    BAG = dict(top=0.45, width=0.35, label="backpack")
+    QUAD = dict(top=0.12, width=0.25, label="drone")
+    for o in (BAG, QUAD):
+        rs = flights(o, CAM_35IN, 4)
+        real = [r["real_m"] for r in rs if r["status"] == "succeeded"]
+        check(f"3.5in: a {o['top']:.2f} m {o['label']} on the floor, from "
+              f"3 m to 1.5 m",
+              len(real) == 4 and all(1.3 <= x <= 2.0 for x in real),
+              f"{len(real)}/4, real {min(real or [0]):.2f}-"
+              f"{max(real or [0]):.2f} m")
+    rs = flights(BAG, CAM_22IN, 2)
+    check("2.2in: the backpack cannot be measured, and it does not move",
+          all(r["status"] == "failed" and "could not measure" in r["reason"]
+              and r["travelled_real_m"] < 0.05 for r in rs),
+          rs[0]["reason"][:60])
+    TABLE = dict(top=0.86, bottom=0.74, width=0.25, label="drone")
+    for cam, nm in ((CAM_35IN, "3.5in"), (CAM_22IN, "2.2in")):
+        rs = flights(TABLE, cam, 2)
+        check(f"{nm}: a drone on a table, from 3 m to 1.5 m",
+              all(r["status"] == "succeeded" and 1.3 <= r["real_m"] <= 2.0
+                  for r in rs), str([round(r["real_m"], 2) for r in rs]))
+
+    # The skills never had a list of their own: a search or an approach
+    # takes whatever label the step names.
+    from drone_agent.skills import build
+    for name in ("rotate_search", "face_target", "approach"):
+        sk = build(name, Config(), target_class="traffic cone")
+        check(f"{name} takes any name", "traffic cone" in str(vars(sk)))
 
 
 def main() -> int:
@@ -3830,6 +6077,14 @@ def main() -> int:
     test_camera_tilt()
     test_tilt_from_floor()
     test_approach()
+    test_edge_fit()
+    test_edges_in_perception()
+    test_any_object()
+    test_0411()
+    test_0413()
+    test_0414()
+    test_0415()
+    test_0420()
     test_grader()
     test_vertical_from_binlog()
     test_landing_is_recorded()

@@ -30,6 +30,10 @@ class Pose:
     vz: Optional[float] = None
     pitch_deg: Optional[float] = None
     roll_deg: Optional[float] = None
+    # 0.41.1: the EKF's horizontal velocity, NED, m/s. The jump check
+    # compares where a sample lands with where this said it would.
+    vx: Optional[float] = None
+    vy: Optional[float] = None
 
     @property
     def yaw_deg(self) -> float:
@@ -88,6 +92,14 @@ class WorldState:
     # the planner's serialiser does not change shape when vision lands.
     objects: List[Dict[str, Any]] = field(default_factory=list)
     scene: Optional[str] = None
+
+    # 0.41.1: the autopilot's STATUSTEXTs that arrived since the previous
+    # tick. "VisOdom: reset" among them means the position just moved.
+    fc_texts: List[str] = field(default_factory=list)
+    # 0.41.1: GPS_RAW_INT, streamed only when the position source is GPS.
+    gps_fix: Optional[int] = None
+    gps_sats: Optional[int] = None
+    gps_hacc_m: Optional[float] = None
 
     # ------------------------------------------------------------------
 
@@ -206,12 +218,20 @@ class WorldState:
                 "pitch_deg": self.pose.pitch_deg,
                 "roll_deg": self.pose.roll_deg,
             }
+            if self.pose.vx is not None:
+                d["pose"]["vx"] = round(self.pose.vx, 3)
+                d["pose"]["vy"] = round(self.pose.vy or 0.0, 3)
         else:
             d["pose"] = None
         if self.objects:
             d["objects"] = self.objects
         if self.scene:
             d["scene"] = self.scene
+        if self.fc_texts:
+            d["fc_texts"] = list(self.fc_texts)
+        if self.gps_fix is not None:
+            d["gps"] = {"fix": self.gps_fix, "sats": self.gps_sats,
+                        "hacc_m": self.gps_hacc_m}
         return d
 
     def to_planner_view(self) -> Dict[str, Any]:
@@ -261,7 +281,8 @@ def from_log(rec: Dict[str, Any]) -> WorldState:
         pose = Pose(x=p["x"], y=p["y"], z=p["z"],
                     yaw_rad=math.radians(p["yaw_deg"]),
                     vz=p.get("vz"), pitch_deg=p.get("pitch_deg"),
-                    roll_deg=p.get("roll_deg"))
+                    roll_deg=p.get("roll_deg"),
+                    vx=p.get("vx"), vy=p.get("vy"))
     link = rec.get("link") or {}
     batt = rec.get("batt") or {}
     return WorldState(
@@ -291,6 +312,10 @@ def from_log(rec: Dict[str, Any]) -> WorldState:
         objects=rec.get("objects") or [],
         scene=rec.get("scene"),
         origin=(tuple(rec["origin"]) if rec.get("origin") else None),
+        fc_texts=list(rec.get("fc_texts") or []),
+        gps_fix=(rec.get("gps") or {}).get("fix"),
+        gps_sats=(rec.get("gps") or {}).get("sats"),
+        gps_hacc_m=(rec.get("gps") or {}).get("hacc_m"),
     )
 
 

@@ -11,5 +11,6 @@
   "width_px": 720,
   "height_px": 576,
   "reproj_err_px": 0.437,
-  "note": "checkerboard 9x6 @ 55mm, 20 views, full analog path [fisheye]"
+  "note": "checkerboard 9x6 @ 55mm, 20 views, full analog path [fisheye]",
+  "tilt_up_deg": 8.48
 }
